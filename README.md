@@ -9,6 +9,30 @@
 - **Telegram Cloud & Cross-Channel Dedup**: Optional isolated `_tg_venv` with incremental channel sync, backfill history, targeted IES/HDRI/Material search, and 3-layer visual + metadata deduplication.
 - **Team / Read-Only LAN Mode & Storage Maintenance**: Safe multi-user studio sharing (`Settings -> Team Mode`) isolating designer settings/collections/temp caches to `%LOCALAPPDATA%\3DBlockLibrary\`, plus Shared Office Collections, Moodboard PNG/PDF export, Storage Audit, and Library Doctor health checks.
 
+## Screenshots
+
+### Blocks Browser, Merge Options & Inspector
+![Atrium Main Blocks Browser](screenshots/01_blocks_browser.png)
+
+### Architectural Color Palette Filter & Offline CLIP AI Search
+![Color Palette Filter and AI Search](screenshots/02_color_palette_ai.png)
+
+### IES Photometric Lights
+![IES Photometric Lights Tab](screenshots/03_ies_lights.png)
+
+### 360° HDRI Environments & Live Rotation / Exposure Controls
+![HDRI Environments Tab](screenshots/04_hdri_environments.png)
+
+### Materials & PBR Library (10 Categories)
+![Materials and PBR Tab](screenshots/05_materials_pbr.png)
+
+### Team / Read-Only Mode & Studio Maintenance
+![Atrium Team Read-Only Mode](screenshots/06_team_readonly_mode.png)
+
+| Team Mode Settings (LAN Admin & Client Script) | Storage & Cache Audit + Library Doctor |
+| --- | --- |
+| ![Settings Team Mode](screenshots/07_settings_team_mode.png) | ![Settings Storage and Maintenance](screenshots/08_settings_maintenance.png) |
+
 ## Quick Start (5 Steps)
 1. Place this folder inside your library root (e.g. `D:\My3DBlocks\_max_plugin\`). On first launch, Atrium automatically creates the category folders and clean empty index/config files.
 2. Drag and drop `install_library_plugin.ms` into the 3ds Max viewport (or run via `Scripting -> Run Script...`).
