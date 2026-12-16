@@ -1,0 +1,19 @@
+# Atrium — 3ds Max Studio Asset Browser
+
+**Atrium** is a dockable, portable asset browser plugin for **Autodesk 3ds Max (2022–2026+)** with automatic **PySide2 / PySide6** compatibility and an **Architectural Dark Slate & Warm Sand** studio UI.
+
+## Key Features
+- **Complete Studio Organization**: 23 curated 3D block categories (`01A_Sofas_Sectionals` .. `10_Full_Scenes`) plus dedicated **IES Lights** (`11_IES`), **360° HDRI** (`12_HDRI`), and **Materials** (`13_Materials` with 10 PBR/Material subcategories).
+- **Smart Merge & Scene Sanitizer**: Extracts `.rar` / `.7z` / `.zip` caches via 7-Zip/WinRAR/zipfile, auto-links map paths, converts materials to the active renderer (Corona / V-Ray), creates Auto-Proxy (`.cgeo` / `.vrmesh`), sets Bottom-Center Pivot, cleans stray lights/cameras, supports **Smart Place**, and **Replace Selected** with full `Ctrl+Z` undo.
+- **Offline CLIP AI Search & Color Palette**: Optional isolated `_ai_venv` for natural-language semantic search, drag-and-drop / clipboard image search, auto-tagging, visual duplicate detection, and architectural color filtering.
+- **Telegram Cloud & Cross-Channel Dedup**: Optional isolated `_tg_venv` with incremental channel sync, backfill history, targeted IES/HDRI/Material search, and 3-layer visual + metadata deduplication.
+- **Team / Read-Only LAN Mode & Storage Maintenance**: Safe multi-user studio sharing (`Settings -> Team Mode`) isolating designer settings/collections/temp caches to `%LOCALAPPDATA%\3DBlockLibrary\`, plus Shared Office Collections, Moodboard PNG/PDF export, Storage Audit, and Library Doctor health checks.
+
+## Quick Start (5 Steps)
+1. Place this folder inside your library root (e.g. `D:\My3DBlocks\_max_plugin\`). On first launch, Atrium automatically creates the category folders and clean empty index/config files.
+2. Drag and drop `install_library_plugin.ms` into the 3ds Max viewport (or run via `Scripting -> Run Script...`).
+3. Add blocks/assets and click **Sync Folders** in the header bar.
+4. *(Optional)* Run `setup_telegram.bat` to install `_tg_venv` for Telegram Cloud & Auto-Inbox sync.
+5. *(Optional)* Run `setup_ai_search.bat` to install `_ai_venv` for Offline CLIP semantic & image search.
+
+Full guides are included in [README_EN.txt](README_EN.txt) and [README_AR.txt](README_AR.txt).

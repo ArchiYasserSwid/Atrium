@@ -1,0 +1,36 @@
+# Sensitive sessions, user configs & local team overrides
+*.session*
+tg_config.json
+tg_state.json
+settings.json
+team_config.json
+install_team_client.ms
+
+# Local indexes, collections & caches
+library_index*.json
+telegram_cloud_index*.json
+assets_index*.json
+collections.json
+shared_collections.json
+local_dedup_cache*.json
+color_palette_cache*.json
+*.npz
+*.csv
+
+# Backups, temp artifacts & release packager
+*.backup.*
+*before_*.*
+*.tmp.*
+build_release_package.py
+
+# Virtual environments & generated cache directories
+_tg_venv/
+_ai_venv/
+_ai_models/
+_thumb_cache/
+_ui_cache/
+_tg_previews/
+_ai_query_tmp/
+__pycache__/
+*.pyc
+*.pyo
