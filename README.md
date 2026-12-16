@@ -42,4 +42,30 @@
 4. *(Optional)* Run `setup_telegram.bat` to install `_tg_venv` for Telegram Cloud & Auto-Inbox sync.
 5. *(Optional)* Run `setup_ai_search.bat` to install `_ai_venv` for Offline CLIP semantic & image search.
 
+## Login & Setup / طريقة تسجيل الدخول والربط
+
+> **Local Library Note:** Browsing local Blocks, IES, HDRI, Materials, and Offline AI Search requires **no login**. Login is only required for the optional **Telegram Cloud & Auto-Inbox** sync.
+
+### English — Telegram Cloud Login (5 Steps)
+1. Run `_max_plugin\setup_telegram.bat` once to install the isolated `_tg_venv` environment.
+2. Get your personal `API ID` and `API Hash` from [my.telegram.org](https://my.telegram.org) → **API development tools** (Create new application if needed).
+3. Inside **Atrium**, open **Sync Telegram → Telegram Settings**, enter your `API ID`, `API Hash`, and target channels, then click **Save**.
+4. Click **Login to Telegram (Terminal)**, then enter your phone number (with country code, e.g. `+971...`), the verification code sent to your Telegram app, and your 2FA password (if enabled).
+5. Once `[OK] Session saved` appears in the terminal, close it and click **Refresh Status** (then **OK**).
+
+> **Privacy:** Your login session (`telegram.session`) and keys (`tg_config.json`) are saved **locally on your computer only** inside `_max_plugin\` and are never uploaded or shared with any external server.
+
+---
+
+### العربية — طريقة تسجيل الدخول والربط (5 خطوات)
+> **ملاحظة:** المكتبة المحلية (البلوكات، IES، HDRI، الخامات، والبحث بالذكاء الاصطناعي) تعمل **بدون أي تسجيل دخول**. تسجيل الدخول مطلوب فقط لتفعيل ميزة **تيليغرام السحابي (Telegram Cloud)**.
+
+1. شغّل الملف `_max_plugin\setup_telegram.bat` مرة واحدة لتثبيت بيئة تيليغرام المعزولة `_tg_venv`.
+2. احصل على `API ID` و `API Hash` لحسابك من موقع [my.telegram.org](https://my.telegram.org) ← **API development tools**.
+3. داخل **Atrium**، افتح **Sync Telegram ← Telegram Settings**، وأدخل `API ID` و `API Hash` وأسماء/روابط القنوات المطلوبة ثم اضغط **Save**.
+4. اضغط **Login to Telegram (Terminal)**، ثم أدخل رقم هاتفك (مع رمز الدولة مثل `+963...` أو `+971...`)، ثم رمز التحقق الذي يصلك على تطبيق تيليغرام، وكلمة مرور التحقق بخطوتين (إن وُجدت).
+5. عند ظهور رسالة `[OK] Session saved` في الطرفية، أغلقها واضغط **Refresh Status** ثم **OK** للبدء بالمزامنة.
+
+> **الخصوصية:** ملف الجلسة (`telegram.session`) وملف الإعدادات (`tg_config.json`) يُحفظان **محلياً على جهازك فقط** داخل مجلد `_max_plugin\` ولا يتم إرسالهما أو مشاركتهما مع أي خادم خارجي.
+
 Full guides are included in [README_EN.txt](README_EN.txt) and [README_AR.txt](README_AR.txt).
