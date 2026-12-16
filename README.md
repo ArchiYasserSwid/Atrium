@@ -1,3 +1,5 @@
+![Atrium](screenshots/atrium_banner.png)
+
 # Atrium — 3ds Max Studio Asset Browser
 
 **Atrium** is a dockable, portable asset browser plugin for **Autodesk 3ds Max (2022–2026+)** with automatic **PySide2 / PySide6** compatibility and an **Architectural Dark Slate & Warm Sand** studio UI.
