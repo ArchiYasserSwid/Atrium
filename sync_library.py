@@ -73,6 +73,7 @@ TAG_STOPWORDS: Set[str] = {
 class SyncReport:
     added_count: int = 0
     removed_count: int = 0
+    no_preview_count: int = 0
     skipped_no_preview: List[str] = field(default_factory=list)
     added_names: List[str] = field(default_factory=list)
     removed_ids: List[str] = field(default_factory=list)
@@ -312,8 +313,7 @@ def _scan_dir_for_archives(
                 valid_previews.append(str(img.relative_to(root)).replace("\\", "/"))
 
         if not valid_previews:
-            report.skipped_no_preview.append(rel_arch)
-            continue
+            report.no_preview_count += 1
 
         total_bytes = sum(p.stat().st_size for p in parts if p.exists())
         known_archive_rels.add(_norm_rel(rel_arch))
@@ -388,8 +388,7 @@ def _scan_new_max_folder(
             break
 
     if not valid_previews:
-        report.skipped_no_preview.append(rel_folder)
-        return
+        report.no_preview_count += 1
 
     primary_max_rel = str(max_files[0].relative_to(root)).replace("\\", "/")
     known_folder_rels.add(_norm_rel(rel_folder))
@@ -411,13 +410,80 @@ def _scan_new_max_folder(
     report.added_names.append(folder.name)
 
 
+def _scan_dir_for_max_files(
+    dp: Path,
+    root: Path,
+    category: str,
+    known_max_rels: Set[str],
+    used_ids: Set[str],
+    report: SyncReport,
+    new_blocks: List[dict],
+) -> None:
+    max_files: List[Path] = []
+    images: List[Path] = []
+    for entry in sorted(dp.iterdir(), key=lambda p: p.name.lower()):
+        if not entry.is_file():
+            continue
+        suf = entry.suffix.lower()
+        if suf == ".max":
+            max_files.append(entry)
+        elif suf in IMAGE_EXTS:
+            images.append(entry)
+
+    if not max_files:
+        return
+
+    for mf in max_files:
+        rel_max = str(mf.relative_to(root)).replace("\\", "/")
+        if _norm_rel(rel_max) in known_max_rels:
+            continue
+
+        valid_previews: List[str] = []
+        for img in images:
+            if img.stem.lower() == mf.stem.lower() or match_preview_suffix(img.stem, mf.stem) is not None:
+                if CHANNEL_KEYWORDS_PAT.search(img.stem) and not PREVIEW_HINT_PAT.search(img.stem):
+                    continue
+                if SHORT_CHANNEL_SUFFIX_PAT.search(img.stem):
+                    continue
+                ok_img, col_reason = analyze_image_qt(img)
+                if ok_img and col_reason is None:
+                    valid_previews.append(str(img.relative_to(root)).replace("\\", "/"))
+
+        if not valid_previews:
+            report.no_preview_count += 1
+
+        try:
+            fsize = mf.stat().st_size
+        except OSError:
+            fsize = 0
+        rel_parent = str(dp.relative_to(root)).replace("\\", "/")
+        known_max_rels.add(_norm_rel(rel_max))
+        new_blocks.append(
+            {
+                "id": build_block_id(rel_max, used_ids),
+                "name": mf.stem,
+                "category": category,
+                "entry_type": "max_file",
+                "tags": extract_tags([mf.stem], category),
+                "archive_path": rel_max,
+                "folder_path": rel_parent,
+                "preview_images": valid_previews,
+                "file_size_mb": round(fsize / (1024 * 1024), 3),
+                "render_engine": detect_render_engine(mf, [mf.stem]),
+            }
+        )
+        report.added_count += 1
+        report.added_names.append(mf.stem)
+
+
 def sync_library_index(root: Path) -> SyncReport:
     """
-    Incrementally sync F:\\Blocks\\library_index.json against disk:
+    Incrementally sync <library_root>/library_index.json against disk:
       1. Preserve existing entries (id, tags, preview_images) if still on disk.
       2. Remove entries whose files/folders no longer exist on disk.
-      3. Discover new archives / max_folders in 01_Seating .. 10_Full_Scenes with valid previews.
+      3. Recursively discover new .max / .zip / .rar / .7z blocks in all category folders.
     """
+    root = Path(os.path.normpath(str(root)))
     index_path = root / "library_index.json"
     if index_path.is_file():
         with index_path.open("r", encoding="utf-8") as f:
@@ -428,6 +494,7 @@ def sync_library_index(root: Path) -> SyncReport:
     existing_blocks: List[dict] = list(index_data.get("blocks", []))
     kept_blocks: List[dict] = []
     known_archive_rels: Set[str] = set()
+    known_max_rels: Set[str] = set()
     known_folder_rels: Set[str] = set()
     used_ids: Set[str] = set()
     report = SyncReport()
@@ -435,8 +502,9 @@ def sync_library_index(root: Path) -> SyncReport:
     # 1. Preserve existing valid blocks and prune manually deleted ones
     for blk in existing_blocks:
         etype = blk.get("entry_type", "archive")
-        rel = blk.get("archive_path", "") if etype == "archive" else blk.get("folder_path", "")
-        abs_target = root / rel if rel else None
+        rel = blk.get("archive_path", "") if etype in ("archive", "max_file") else blk.get("folder_path", "")
+        rel_norm = rel.replace("\\", "/").lstrip("/") if rel else ""
+        abs_target = Path(os.path.normpath(str(root / rel_norm))) if rel_norm else None
         if abs_target is None or not abs_target.exists():
             report.removed_count += 1
             if blk.get("id"):
@@ -448,21 +516,24 @@ def sync_library_index(root: Path) -> SyncReport:
         if blk.get("id"):
             used_ids.add(blk["id"])
         if etype == "archive":
-            known_archive_rels.add(_norm_rel(rel))
+            known_archive_rels.add(_norm_rel(rel_norm))
+        elif etype == "max_file":
+            known_max_rels.add(_norm_rel(rel_norm))
         else:
-            known_folder_rels.add(_norm_rel(rel))
+            known_folder_rels.add(_norm_rel(rel_norm))
 
-    # 2. Incrementally scan 01_Seating .. 10_Full_Scenes for newly added blocks
+    # 2. Incrementally scan all category folders recursively for newly added blocks
     new_blocks: List[dict] = []
     for cat in MAIN_CATEGORIES:
         cat_dir = root / cat
         if not cat_dir.is_dir():
             continue
 
-        # Scan archives directly inside cat_dir
+        # Scan archives and standalone .max files directly inside cat_dir
         _scan_dir_for_archives(cat_dir, root, cat, known_archive_rels, used_ids, report, new_blocks)
+        _scan_dir_for_max_files(cat_dir, root, cat, known_max_rels, used_ids, report, new_blocks)
 
-        # Scan subdirectories in cat_dir
+        # Scan subdirectories in cat_dir recursively
         for sub in sorted(cat_dir.iterdir(), key=lambda p: p.name.lower()):
             if not sub.is_dir():
                 continue
@@ -470,13 +541,24 @@ def sync_library_index(root: Path) -> SyncReport:
             if rel_sub in known_folder_rels:
                 continue
 
-            # If folder contains .max files anywhere inside -> treat as max_folder bundle
-            if any(sub.rglob("*.max")):
+            has_archives = False
+            has_max = False
+            for dp_str, _dns, fns in os.walk(sub):
+                for fn in fns:
+                    if fn.lower().endswith(".max"):
+                        has_max = True
+                    elif split_archive_filename(fn) is not None:
+                        has_archives = True
+                if has_archives and has_max:
+                    break
+
+            if has_max and not has_archives:
                 _scan_new_max_folder(sub, root, cat, known_folder_rels, used_ids, report, new_blocks)
             else:
-                # Non-max subfolder dropped by user containing archive(s)
                 for dp_str, _dns, _fns in os.walk(sub):
-                    _scan_dir_for_archives(Path(dp_str), root, cat, known_archive_rels, used_ids, report, new_blocks)
+                    dp = Path(dp_str)
+                    _scan_dir_for_archives(dp, root, cat, known_archive_rels, used_ids, report, new_blocks)
+                    _scan_dir_for_max_files(dp, root, cat, known_max_rels, used_ids, report, new_blocks)
 
     final_blocks = kept_blocks + new_blocks
     report.total_blocks = len(final_blocks)

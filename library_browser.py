@@ -2315,6 +2315,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
         self.cat_list = QtWidgets.QListWidget()
         self.cat_list.setObjectName("CategorySidebar")
+        self.cat_list.setMinimumWidth(190)
         self.cat_list.setMouseTracking(True)
         self.cat_list.setVerticalScrollMode(
             getattr(QtWidgets.QAbstractItemView, "ScrollMode", QtWidgets.QAbstractItemView).ScrollPerPixel
@@ -3274,6 +3275,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             self.ai_search_btn.blockSignals(True)
             self.ai_search_btn.setChecked(False)
             self.ai_search_btn.blockSignals(False)
+        if "query_clipboard_" in self.search_edit.text():
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
         self._apply_filters()
 
     def _browse_search_image(self) -> None:
@@ -3428,13 +3433,27 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 f"AI {mode} search: {len(self.filtered_blocks)} matches ({elapsed} ms)"
             )
         elif mtype == "error":
-            self.status_lbl.setText(f"AI Search error: {obj.get('message', '')}")
+            err_msg = str(obj.get("message", "") or "Unknown AI error")
+            self._clear_ai_search()
+            if obj.get("code") == "missing_ai_deps" or "no module named 'numpy'" in err_msg.lower():
+                self.status_lbl.setText(
+                    "AI Search unavailable: run _max_plugin\\setup_ai_search.bat to install numpy & CLIP."
+                )
+            else:
+                self.status_lbl.setText(f"AI Search error: {err_msg}")
 
     def _on_ai_daemon_finished(self, exit_code: int, _exit_status: object = None) -> None:
         self._ai_daemon_proc = None
         self._ai_daemon_ready = False
-        if exit_code != 0 and self._ai_daemon_stderr_buf.strip():
-            self.status_lbl.setText(f"AI Search worker exited ({exit_code}).")
+        if exit_code != 0:
+            self._clear_ai_search()
+            stderr_low = self._ai_daemon_stderr_buf.lower()
+            if "no module named 'numpy'" in stderr_low or "modulenotfounderror" in stderr_low:
+                self.status_lbl.setText(
+                    "AI Search unavailable: run _max_plugin\\setup_ai_search.bat to install numpy & CLIP."
+                )
+            elif self._ai_daemon_stderr_buf.strip():
+                self.status_lbl.setText(f"AI Search worker exited ({exit_code}).")
 
     def _load_color_palette_cache(self) -> None:
         self.color_palette_map = {}
@@ -3623,7 +3642,21 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             )
             QtWidgets.QMessageBox.information(self, "AI Auto-Classify Complete", summary)
         elif mtype == "error":
-            QtWidgets.QMessageBox.critical(self, "AI Worker Error", obj.get("message", "Unknown error"))
+            err_msg = str(obj.get("message", "") or "Unknown error")
+            self._clear_ai_search()
+            if obj.get("code") == "missing_ai_deps" or "no module named 'numpy'" in err_msg.lower():
+                self.status_lbl.setText(
+                    "AI Search unavailable: run _max_plugin\\setup_ai_search.bat to install numpy & CLIP."
+                )
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "AI Dependencies Missing",
+                    "AI Search requires numpy & CLIP inside _ai_venv.\n\n"
+                    f"Run: {PLUGIN_DIR / 'setup_ai_search.bat'}\n\n"
+                    "All other Atrium features continue to work normally without it.",
+                )
+            else:
+                QtWidgets.QMessageBox.critical(self, "AI Worker Error", err_msg)
 
     def _on_ai_index_finished(self, exit_code: int, _exit_status: object = None) -> None:
         if self._ai_index_stdout_buf.strip():
@@ -3631,8 +3664,15 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 self._handle_ai_index_msg(json.loads(self._ai_index_stdout_buf.strip()))
             except Exception:
                 pass
-        if exit_code != 0 and self._ai_index_stderr_buf.strip():
-            self.status_lbl.setText(f"AI index build exited ({exit_code})")
+        if exit_code != 0:
+            self._clear_ai_search()
+            stderr_low = self._ai_index_stderr_buf.lower()
+            if "no module named 'numpy'" in stderr_low or "modulenotfounderror" in stderr_low:
+                self.status_lbl.setText(
+                    "AI Search unavailable: run _max_plugin\\setup_ai_search.bat to install numpy & CLIP."
+                )
+            elif self._ai_index_stderr_buf.strip():
+                self.status_lbl.setText(f"AI index build exited ({exit_code})")
         self._ai_index_proc = None
         if self._tg_proc is None:
             self.tg_progress_bar.setVisible(False)
@@ -3678,13 +3718,28 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
         summary = (
             f"Sync Complete:\n"
-            f"- Blocks: +{report.added_count} new, -{report.removed_count} removed.\n"
+            f"- Blocks: +{report.added_count} new, -{report.removed_count} removed ({report.total_blocks} total indexed).\n"
             f"- Scene Assets: {asset_stats.get('ies', 0)} IES, "
             f"{asset_stats.get('hdri', 0)} HDRI, {asset_stats.get('material', 0)} Materials."
         )
-        if report.skipped_no_preview:
-            summary += f"\nSkipped {len(report.skipped_no_preview)} block(s) with no valid 3D preview."
-        self.status_lbl.setText(summary.replace("\n", " | "))
+        no_prev_n = getattr(report, "no_preview_count", 0)
+        if no_prev_n:
+            summary += f"\n- {no_prev_n} block(s) indexed without preview images (placeholder shown)."
+        if report.total_blocks == 0 and sum(int(asset_stats.get(k, 0)) for k in ("ies", "hdri", "material")) == 0:
+            lib_root = self.get_library_root()
+            summary += (
+                f"\n\n0 assets found in:\n{lib_root}\n"
+                "Place .max, .zip, .rar, or .7z files inside category folders (e.g. 01A_Sofas_Sectionals)."
+            )
+            self.status_lbl.setText(
+                f"Sync Complete: 0 blocks found in {lib_root} — add .max/.zip/.rar/.7z inside category folders."
+            )
+        else:
+            self.status_lbl.setText(
+                f"Sync Complete: +{report.added_count} new, {report.total_blocks} total blocks | "
+                f"{asset_stats.get('ies', 0)} IES, {asset_stats.get('hdri', 0)} HDRI, "
+                f"{asset_stats.get('material', 0)} Materials."
+            )
         QtWidgets.QMessageBox.information(self, "Sync Folders Complete", summary)
 
     @QtCore.Slot(str)

@@ -527,14 +527,25 @@ QComboBox QAbstractItemView {{
 }}
 QListWidget#CategorySidebar {{
     background-color: {PALETTE['bg_surface']};
+    color: #E6E6E6;
     border: 1px solid {PALETTE['border']};
     border-radius: 8px;
     padding: 4px;
     outline: 0;
 }}
 QListWidget#CategorySidebar::item {{
+    color: #E6E6E6;
+    background-color: transparent;
     padding: 6px 8px;
     border-radius: 6px;
+}}
+QListWidget#CategorySidebar::item:hover {{
+    color: {PALETTE['text_primary']};
+    background-color: {PALETTE['bg_card_hover']};
+}}
+QListWidget#CategorySidebar::item:selected {{
+    color: {PALETTE['text_primary']};
+    background-color: {PALETTE['bg_card_hover']};
 }}
 QListView#BlockGrid {{
     background-color: {PALETTE['bg_canvas']};
@@ -760,10 +771,18 @@ QHeaderView::section {{
 }}
 QListWidget#SimpleList {{
     background-color: {PALETTE['bg_input']};
+    color: #E6E6E6;
     border: 1px solid {PALETTE['border']};
     border-radius: 6px;
     padding: 4px;
     outline: 0;
+}}
+QListWidget#SimpleList::item {{
+    color: #E6E6E6;
+}}
+QListWidget#SimpleList::item:selected {{
+    color: {PALETTE['text_primary']};
+    background-color: {PALETTE['walnut']};
 }}
 """
 
@@ -782,8 +801,14 @@ class SidebarItemDelegate(QtWidgets.QStyledItemDelegate):
         option: QtWidgets.QStyleOptionViewItem,
         index: QtCore.QModelIndex,
     ) -> None:
-        raw_text = str(index.data(getattr(QtCore.Qt, "DisplayRole", None) or QtCore.Qt.ItemDataRole.DisplayRole) or "")
-        user_data = index.data(getattr(QtCore.Qt, "UserRole", None) or QtCore.Qt.ItemDataRole.UserRole)
+        display_role = getattr(QtCore.Qt, "DisplayRole", None)
+        if display_role is None:
+            display_role = QtCore.Qt.ItemDataRole.DisplayRole
+        user_role = getattr(QtCore.Qt, "UserRole", None)
+        if user_role is None:
+            user_role = QtCore.Qt.ItemDataRole.UserRole
+        raw_text = str(index.data(display_role) or "")
+        user_data = index.data(user_role)
         is_team_item = (
             isinstance(user_data, (tuple, list))
             and len(user_data) >= 2
@@ -860,10 +885,15 @@ class SidebarItemDelegate(QtWidgets.QStyledItemDelegate):
         t_font.setPointSize(9)
         t_font.setBold(is_sel)
         painter.setFont(t_font)
-        painter.setPen(QtGui.QColor(PALETTE["text_primary"]) if is_sel else QtGui.QColor(PALETTE["text_secondary"]))
-        text_rect = QtCore.QRect(rect.left() + left_pad, rect.top(), rect.width() - left_pad - right_reserve, rect.height())
-        elide_r = getattr(QtCore.Qt, "ElideRight", None) or QtCore.Qt.TextElideMode.ElideRight
-        elided = QtGui.QFontMetrics(t_font).elidedText(clean_label, elide_r, text_rect.width())
+        normal_color = QtGui.QColor("#E6E6E6")
+        active_color = QtGui.QColor(PALETTE["text_primary"])
+        painter.setPen(active_color if (is_sel or is_hov) else normal_color)
+        avail_w = max(24, rect.width() - left_pad - right_reserve)
+        text_rect = QtCore.QRect(rect.left() + left_pad, rect.top(), avail_w, rect.height())
+        elide_r = getattr(QtCore.Qt, "ElideRight", None)
+        if elide_r is None:
+            elide_r = QtCore.Qt.TextElideMode.ElideRight
+        elided = QtGui.QFontMetrics(t_font).elidedText(clean_label, elide_r, avail_w)
         painter.drawText(text_rect, AlignmentFlag.AlignLeft | AlignmentFlag.AlignVCenter, elided)
 
         painter.restore()

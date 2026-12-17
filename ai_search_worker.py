@@ -203,6 +203,21 @@ def emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+class MissingAIDependencyError(RuntimeError):
+    """Raised when optional AI dependencies (numpy / torch / open_clip) are missing."""
+
+
+def _import_numpy():
+    try:
+        import numpy as np  # type: ignore
+        return np
+    except ImportError as exc:
+        raise MissingAIDependencyError(
+            "AI Search requires numpy & open_clip inside _ai_venv. "
+            "Run _max_plugin\\setup_ai_search.bat to install."
+        ) from exc
+
+
 def _configure_cache_env(allow_network: bool) -> None:
     MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HOME"] = str(MODEL_CACHE_DIR)
@@ -255,7 +270,7 @@ class ClipEngine:
             return
         _configure_cache_env(self.allow_network)
 
-        import numpy as np  # type: ignore
+        np = _import_numpy()
         import torch  # type: ignore
         import open_clip  # type: ignore
         from PIL import Image  # type: ignore
@@ -449,7 +464,7 @@ def collect_preview_entries(library_root: Path, limit_blocks: int = 0) -> List[T
 
 def _load_existing_npz(npz_path: Path) -> Tuple[Dict[str, Tuple[str, str, float, object]], int]:
     """Load existing clip_embeddings.npz into dict key -> (block_id, rel_path, mtime, vec_f16)."""
-    import numpy as np  # type: ignore
+    np = _import_numpy()
 
     if not npz_path.is_file():
         return {}, 0
@@ -479,7 +494,7 @@ def build_index(
     rebuild_all: bool = False,
 ) -> dict:
     """Incrementally build or update clip_embeddings.npz."""
-    import numpy as np  # type: ignore
+    np = _import_numpy()
 
     emit({"type": "progress", "percent": 1, "message": "Scanning library previews..."})
     candidates = collect_preview_entries(library_root, limit_blocks=limit_blocks)
@@ -657,7 +672,7 @@ def extract_dominant_colors(image_path: Path) -> Tuple[List[str], List[str]]:
     Extract 1-2 architectural palette labels + top 3 dominant RGB hex codes from preview image.
     Excludes outer 8% border, studio white backgrounds (R>238 & G>238 & B>238), and shadow noise (<18).
     """
-    import numpy as np  # type: ignore
+    np = _import_numpy()
     from PIL import Image  # type: ignore
 
     if not image_path.is_file():
@@ -980,7 +995,7 @@ def _move_local_block_safely(library_root: Path, blk: dict, target_cat: str) -> 
 def _remap_embeddings_paths(embeddings_path: Path, preview_remap: Dict[str, str], library_root: Path) -> None:
     if not preview_remap or not embeddings_path.is_file():
         return
-    import numpy as np  # type: ignore
+    np = _import_numpy()
 
     with np.load(embeddings_path, allow_pickle=False) as data:
         model_tag = data["model_tag"].copy()
@@ -1035,7 +1050,7 @@ def run_auto_classify(
     """
     Zero-shot CLIP visual tagging & categorization for blocks and/or materials.
     """
-    import numpy as np  # type: ignore
+    np = _import_numpy()
 
     if not embeddings_path.is_file():
         build_index(engine=engine, library_root=library_root, embeddings_path=embeddings_path)
@@ -1254,7 +1269,7 @@ def run_find_visual_duplicates(
     Fast NumPy cosine matrix search across normalized clip_embeddings.npz vectors
     to cluster near-identical blocks/materials (>= threshold) without touching disk or UI thread.
     """
-    import numpy as np  # type: ignore
+    np = _import_numpy()
 
     if not embeddings_path.is_file():
         raise FileNotFoundError("AI visual index not built yet. Run Rebuild / Update AI Visual & Color Index first.")
@@ -1431,7 +1446,7 @@ class EmbeddingsStore:
         self.num_blocks = 0
 
     def load(self) -> None:
-        import numpy as np  # type: ignore
+        np = _import_numpy()
 
         if not self.npz_path.is_file():
             raise FileNotFoundError(
@@ -1601,6 +1616,9 @@ def main() -> int:
                 emit_done=True,
             )
             return 0
+        except MissingAIDependencyError as exc:
+            emit({"type": "error", "code": "missing_ai_deps", "message": str(exc)})
+            return 1
         except Exception as exc:
             emit({"type": "error", "message": str(exc)})
             return 1
@@ -1614,6 +1632,9 @@ def main() -> int:
                 asset_type=str(args.asset_type),
             )
             return 0
+        except MissingAIDependencyError as exc:
+            emit({"type": "error", "code": "missing_ai_deps", "message": str(exc)})
+            return 1
         except Exception as exc:
             emit({"type": "error", "message": str(exc)})
             return 1
@@ -1669,6 +1690,9 @@ def main() -> int:
 
         emit({"type": "error", "message": "Specify an AI command (--build-index, --extract-colors, --auto-classify, --find-visual-duplicates, --search-text, --search-image, --daemon)."})
         return 2
+    except MissingAIDependencyError as exc:
+        emit({"type": "error", "code": "missing_ai_deps", "message": str(exc)})
+        return 1
     except Exception as exc:
         emit({"type": "error", "message": str(exc)})
         return 1
