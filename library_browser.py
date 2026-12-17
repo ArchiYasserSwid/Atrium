@@ -80,6 +80,12 @@ from assets_manager import (  # noqa: E402
     sync_assets_index,
     update_active_hdri_params,
 )
+from updater import (  # noqa: E402
+    APP_VERSION,
+    RELEASES_PAGE_URL,
+    check_for_updates,
+    download_and_apply_update,
+)
 from ui_theme import (  # noqa: E402
     PALETTE,
     SidebarItemDelegate,
@@ -663,6 +669,40 @@ class _MaintTask(QtCore.QRunnable):
             self.signals.failed.emit(self.op_name, str(exc))
 
 
+class _UpdateSignals(QtCore.QObject):
+    check_done = QtCore.Signal(object)
+    install_done = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+
+class _UpdateCheckWorker(QtCore.QRunnable):
+    def __init__(self, signals: _UpdateSignals) -> None:
+        super().__init__()
+        self.signals = signals
+
+    def run(self) -> None:
+        try:
+            info = check_for_updates()
+            self.signals.check_done.emit(info)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
+class _UpdateInstallWorker(QtCore.QRunnable):
+    def __init__(self, download_url: str, plugin_dir: Path, signals: _UpdateSignals) -> None:
+        super().__init__()
+        self.download_url = download_url
+        self.plugin_dir = plugin_dir
+        self.signals = signals
+
+    def run(self) -> None:
+        try:
+            updated = download_and_apply_update(self.download_url, self.plugin_dir)
+            self.signals.install_done.emit(updated)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
 class SettingsDialog(QtWidgets.QDialog):
     """Settings modal with General, Team Mode (Admin), and Storage & Maintenance (Admin) tabs."""
 
@@ -791,6 +831,17 @@ class SettingsDialog(QtWidgets.QDialog):
             )
             ro_info.setWordWrap(True)
             gen_layout.addWidget(ro_info)
+
+        upd_row = QtWidgets.QHBoxLayout()
+        self.check_updates_btn = QtWidgets.QPushButton("Check for Updates")
+        self.check_updates_btn.setToolTip("Check GitHub Releases for a newer version of Atrium.")
+        self.check_updates_btn.clicked.connect(self._start_update_check)
+        self.version_status_lbl = QtWidgets.QLabel(
+            f"<span style='color:{PALETTE['text_secondary']};'>Current Version: v{APP_VERSION}</span>"
+        )
+        upd_row.addWidget(self.check_updates_btn)
+        upd_row.addWidget(self.version_status_lbl, stretch=1)
+        gen_layout.addLayout(upd_row)
 
         gen_layout.addStretch()
         self.tabs.addTab(gen_tab, "General")
@@ -1275,6 +1326,134 @@ class SettingsDialog(QtWidgets.QDialog):
         if self.on_rebuild_ai is not None:
             self._save()
             self.on_rebuild_ai()
+
+    def _open_releases_page(self, url: str = RELEASES_PAGE_URL) -> None:
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(url or RELEASES_PAGE_URL))
+
+    def _start_update_check(self) -> None:
+        self.check_updates_btn.setEnabled(False)
+        self.check_updates_btn.setText("Checking...")
+        self.version_status_lbl.setText(
+            f"<span style='color:{PALETTE['accent_text']};'>Checking GitHub for updates (v{APP_VERSION})...</span>"
+        )
+        self._upd_signals = _UpdateSignals(self)
+        self._upd_signals.check_done.connect(self._on_update_check_done)
+        self._upd_signals.failed.connect(self._on_update_check_failed)
+        QtCore.QThreadPool.globalInstance().start(_UpdateCheckWorker(self._upd_signals))
+
+    @QtCore.Slot(object)
+    def _on_update_check_done(self, info: dict) -> None:
+        self.check_updates_btn.setEnabled(True)
+        self.check_updates_btn.setText("Check for Updates")
+        self.version_status_lbl.setText(
+            f"<span style='color:{PALETTE['text_secondary']};'>Current Version: v{APP_VERSION}</span>"
+        )
+        if not info.get("has_update"):
+            QtWidgets.QMessageBox.information(
+                self,
+                "Atrium Updates",
+                f"You're up to date (v{APP_VERSION}).",
+            )
+            return
+        self._show_update_dialog(info)
+
+    @QtCore.Slot(str)
+    def _on_update_check_failed(self, err_msg: str) -> None:
+        self.check_updates_btn.setEnabled(True)
+        self.check_updates_btn.setText("Check for Updates")
+        self.version_status_lbl.setText(
+            f"<span style='color:{PALETTE['text_secondary']};'>Current Version: v{APP_VERSION}</span>"
+        )
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Update Check Failed")
+        box.setText(f"Could not check for updates:\n{err_msg}")
+        open_btn = box.addButton("Open Download Page", QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Ok)
+        box.exec_()
+        if box.clickedButton() == open_btn:
+            self._open_releases_page(RELEASES_PAGE_URL)
+
+    def _show_update_dialog(self, info: dict) -> None:
+        latest_ver = str(info.get("latest_version") or "")
+        notes = str(info.get("release_notes") or "No release notes provided.")
+        dl_url = str(info.get("download_url") or "")
+        html_url = str(info.get("html_url") or RELEASES_PAGE_URL)
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(f"Atrium Update Available — v{latest_ver}")
+        dlg.setMinimumSize(460, 320)
+        lay = QtWidgets.QVBoxLayout(dlg)
+
+        hdr = QtWidgets.QLabel(
+            f"<b>Atrium v{latest_ver}</b> is available (installed: v{APP_VERSION}).<br>"
+            "<span style='color:#9AA8B0;'>Your settings, Telegram sessions, databases, and caches will be preserved.</span>"
+        )
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        notes_box = QtWidgets.QPlainTextEdit()
+        notes_box.setReadOnly(True)
+        notes_box.setPlainText(notes)
+        lay.addWidget(notes_box, stretch=1)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        browser_btn = QtWidgets.QPushButton("Open Download Page")
+        browser_btn.clicked.connect(lambda: self._open_releases_page(html_url))
+        update_btn = QtWidgets.QPushButton("Update Now")
+        update_btn.setObjectName("PrimaryBtn")
+        update_btn.setEnabled(bool(dl_url))
+        cancel_btn = QtWidgets.QPushButton("Later")
+        cancel_btn.clicked.connect(dlg.reject)
+
+        btn_row.addWidget(browser_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(update_btn)
+        lay.addLayout(btn_row)
+
+        def _do_install() -> None:
+            update_btn.setEnabled(False)
+            update_btn.setText("Updating...")
+            cancel_btn.setEnabled(False)
+            self._inst_signals = _UpdateSignals(dlg)
+            self._inst_signals.install_done.connect(lambda files: _on_inst_ok(files, dlg))
+            self._inst_signals.failed.connect(lambda err: _on_inst_err(err, dlg, update_btn, cancel_btn, html_url))
+            QtCore.QThreadPool.globalInstance().start(
+                _UpdateInstallWorker(dl_url, PLUGIN_DIR, self._inst_signals)
+            )
+
+        def _on_inst_ok(files: list, modal: QtWidgets.QDialog) -> None:
+            modal.accept()
+            QtWidgets.QMessageBox.information(
+                self,
+                "Atrium Updated",
+                f"Successfully updated to Atrium v{latest_ver} ({len(files)} file(s) updated).\n\n"
+                "Please close and reopen the Atrium window (or restart 3ds Max) to activate the new version.",
+            )
+
+        def _on_inst_err(
+            err: str,
+            modal: QtWidgets.QDialog,
+            upd_b: QtWidgets.QPushButton,
+            can_b: QtWidgets.QPushButton,
+            page_url: str,
+        ) -> None:
+            upd_b.setEnabled(True)
+            upd_b.setText("Update Now")
+            can_b.setEnabled(True)
+            box = QtWidgets.QMessageBox(modal)
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle("Update Failed")
+            box.setText(f"Could not apply update:\n{err}")
+            open_b = box.addButton("Open Download Page", QtWidgets.QMessageBox.ActionRole)
+            box.addButton(QtWidgets.QMessageBox.Ok)
+            box.exec_()
+            if box.clickedButton() == open_b:
+                self._open_releases_page(page_url)
+
+        update_btn.clicked.connect(_do_install)
+        dlg.exec_()
 
     def _save(self) -> None:
         if not self.team_ctx.is_read_only:
