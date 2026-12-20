@@ -43,6 +43,7 @@ from thumb_cache import (  # noqa: E402
 from extractor_merger import (  # noqa: E402
     clear_extracted_cache,
     clear_proxy_cache,
+    CorruptArchiveError,
     detect_active_renderer,
     detect_archive_tools,
     find_cached_proxy,
@@ -72,6 +73,8 @@ from assets_manager import (  # noqa: E402
     apply_hdri_in_max,
     apply_ies_in_max,
     apply_material_in_max,
+    apply_material_to_viewport_cursor,
+    delete_material_preview_sphere,
     ensure_asset_folders,
     list_mat_library_names,
     load_assets_index,
@@ -155,7 +158,11 @@ def load_settings(settings_file: Optional[Path] = None) -> dict:
         "bottom_center_pivot": True,
         "auto_assign_layer": True,
         "smart_place_after_merge": True,
+        "auto_check_unit_scale": True,
         "inspector_visible": True,
+        "last_browse_mode": "blocks",
+        "last_category": "ALL",
+        "last_source_filter": "ALL",
     }
     target = Path(settings_file) if settings_file else SETTINGS_FILE
     if target.is_file():
@@ -2119,8 +2126,15 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self.filtered_blocks: List[dict] = []
         self.current_block: Optional[dict] = None
         self.current_preview_idx: int = 0
-        self.browse_mode: str = "blocks"  # "blocks" | "ies" | "hdri" | "material"
-        self.source_filter: str = "ALL"
+        self.browse_mode: str = str(self.settings.get("last_browse_mode") or "blocks")
+        if self.browse_mode not in ("blocks", "ies", "hdri", "material"):
+            self.browse_mode = "blocks"
+        self.source_filter: str = str(self.settings.get("last_source_filter") or "ALL")
+        if self.source_filter not in ("ALL", "LOCAL", "CLOUD"):
+            self.source_filter = "ALL"
+        self._drag_start_pos: Optional[QtCore.QPoint] = None
+        self._drag_asset: Optional[dict] = None
+        self._dragging_asset: bool = False
         self.active_collection: Optional[str] = None
         self.active_collection_is_shared: bool = False
         self.collections_mgr = CollectionsManager(
@@ -2166,7 +2180,9 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             bootstrap_first_run(self.get_library_root(), PLUGIN_DIR)
             ensure_asset_folders(self.get_library_root())
         self._apply_team_mode_ui()
+        self._restore_last_ui_state()
         self.reload_index()
+        self._restore_last_category_selection()
 
     def get_library_root(self) -> Path:
         return Path(self.settings.get("library_root", str(DEFAULT_LIBRARY_ROOT)))
@@ -2711,6 +2727,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self.chk_smart_place.setChecked(bool(self.settings.get("smart_place_after_merge", True)))
         self.chk_smart_place.stateChanged.connect(self._save_merge_options)
 
+        self.chk_unit_scale = QtWidgets.QCheckBox("Auto-Check Unit Scale")
+        self.chk_unit_scale.setChecked(bool(self.settings.get("auto_check_unit_scale", True)))
+        self.chk_unit_scale.stateChanged.connect(self._save_merge_options)
+
         proxy_thresh_row = QtWidgets.QHBoxLayout()
         proxy_thresh_row.setContentsMargins(22, 0, 0, 0)
         proxy_lbl = QtWidgets.QLabel("Max faces:")
@@ -2728,6 +2748,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         opts_layout.addWidget(self.chk_bottom_pivot)
         opts_layout.addWidget(self.chk_assign_layer)
         opts_layout.addWidget(self.chk_smart_place)
+        opts_layout.addWidget(self.chk_unit_scale)
         opts_layout.addWidget(self.chk_auto_group)
         opts_layout.addWidget(self.chk_map_paths)
         opts_layout.addWidget(self.chk_copy_textures)
@@ -2801,6 +2822,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         mat_lib_row.addWidget(self.mat_lib_combo, stretch=1)
         mat_lib_row.addWidget(load_mat_btn)
         mat_l.addWidget(self.mat_lib_widget)
+        self.del_preview_sphere_btn = QtWidgets.QPushButton("Delete Preview Sphere")
+        self.del_preview_sphere_btn.setToolTip("Remove Atrium_Material_Preview sphere from the 3ds Max scene")
+        self.del_preview_sphere_btn.clicked.connect(self._delete_preview_sphere_clicked)
+        mat_l.addWidget(self.del_preview_sphere_btn)
         self.mat_box.setVisible(False)
         insp_layout.addWidget(self.mat_box)
 
@@ -2873,7 +2898,54 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self.settings["bottom_center_pivot"] = self.chk_bottom_pivot.isChecked()
         self.settings["auto_assign_layer"] = self.chk_assign_layer.isChecked()
         self.settings["smart_place_after_merge"] = self.chk_smart_place.isChecked()
+        self.settings["auto_check_unit_scale"] = self.chk_unit_scale.isChecked()
         self._save_user_settings()
+
+    def _restore_last_ui_state(self) -> None:
+        mode = self.browse_mode
+        is_blocks = (mode == "blocks")
+        for k, btn in self.mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(k == mode)
+            btn.blockSignals(False)
+        for m_key, m_icon in (("blocks", "cube"), ("ies", "light"), ("hdri", "sun"), ("material", "sphere")):
+            btn = self.mode_buttons.get(m_key)
+            if btn is not None:
+                btn.setIcon(make_vector_icon(m_icon, PALETTE["text_on_accent"] if m_key == mode else PALETTE["text_secondary"], 14))
+        for k, btn in self.source_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(k == self.source_filter)
+            btn.blockSignals(False)
+        self.col_box.setVisible(is_blocks)
+        self.opts_box.setVisible(is_blocks)
+        self.replace_btn.setVisible(is_blocks)
+        self.ies_box.setVisible(mode == "ies")
+        self.hdri_box.setVisible(mode == "hdri")
+        self.mat_box.setVisible(mode == "material")
+        supports_color = mode in ("blocks", "material")
+        self.color_filter_btn.setVisible(supports_color)
+        self.color_bar_frame.setVisible(supports_color and self.color_filter_btn.isChecked())
+
+    def _restore_last_category_selection(self) -> None:
+        last_cat = str(self.settings.get("last_category") or "ALL")
+        if not last_cat or last_cat == "ALL":
+            return
+        for row in range(self.cat_list.count()):
+            it = self.cat_list.item(row)
+            if it is not None and it.data(ItemDataRole.UserRole) == last_cat:
+                self.cat_list.setCurrentRow(row)
+                break
+
+    def _delete_preview_sphere_clicked(self) -> None:
+        try:
+            removed = delete_material_preview_sphere()
+            self.status_lbl.setText(
+                "Deleted Atrium_Material_Preview sphere from scene."
+                if removed
+                else "No Atrium_Material_Preview sphere found in scene."
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Delete Preview Sphere", str(exc))
 
     def _refresh_renderer_badge(self) -> None:
         ren = detect_active_renderer()
@@ -2887,17 +2959,67 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
         press_type = getattr(QtCore.QEvent, "MouseButtonPress", None) or QtCore.QEvent.Type.MouseButtonPress
+        move_type = getattr(QtCore.QEvent, "MouseMove", None) or QtCore.QEvent.Type.MouseMove
+        rel_type = getattr(QtCore.QEvent, "MouseButtonRelease", None) or QtCore.QEvent.Type.MouseButtonRelease
         left_btn = getattr(QtCore.Qt, "LeftButton", None) or QtCore.Qt.MouseButton.LeftButton
-        if obj is self.grid_view.viewport() and event.type() == press_type and event.button() == left_btn:
-            idx = self.grid_view.indexAt(event.pos())
-            if idx.isValid():
-                s_rect = LibraryItemDelegate.star_rect_for(self.grid_view.visualRect(idx))
-                if s_rect.contains(event.pos()):
+
+        if obj is self.grid_view.viewport():
+            etype = event.type()
+            if etype == press_type and event.button() == left_btn:
+                idx = self.grid_view.indexAt(event.pos())
+                if idx.isValid():
+                    s_rect = LibraryItemDelegate.star_rect_for(self.grid_view.visualRect(idx))
                     blk = self.model.block_at(idx.row())
-                    if blk:
-                        self._toggle_favorite(blk)
+                    if s_rect.contains(event.pos()):
+                        if blk:
+                            self._toggle_favorite(blk)
+                        return True
+                    if blk and blk.get("asset_type") in ("material", "hdri") and blk.get("source", "local") != "cloud":
+                        self._drag_start_pos = QtCore.QPoint(event.pos())
+                        self._drag_asset = blk
+                        self._dragging_asset = False
+            elif etype == move_type and self._drag_asset is not None and self._drag_start_pos is not None:
+                if (event.pos() - self._drag_start_pos).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
+                    if not self._dragging_asset:
+                        self._dragging_asset = True
+                        QtWidgets.QApplication.setOverrideCursor(CursorShape.DragCopyCursor)
+                    return True
+            elif etype == rel_type and self._drag_asset is not None:
+                was_dragging = self._dragging_asset
+                dragged = self._drag_asset
+                self._drag_start_pos = None
+                self._drag_asset = None
+                self._dragging_asset = False
+                if was_dragging:
+                    while QtWidgets.QApplication.overrideCursor() is not None:
+                        QtWidgets.QApplication.restoreOverrideCursor()
+                    gpos = event.globalPos() if hasattr(event, "globalPos") else QtGui.QCursor.pos()
+                    win_rect = QtCore.QRect(self.mapToGlobal(QtCore.QPoint(0, 0)), self.size())
+                    if not win_rect.contains(gpos):
+                        self._apply_dropped_asset(dragged, gpos.x(), gpos.y())
                     return True
         return super().eventFilter(obj, event)
+
+    def _apply_dropped_asset(self, blk: dict, screen_x: int, screen_y: int) -> None:
+        atype = blk.get("asset_type", "")
+        lib_root = self.get_library_root()
+        try:
+            self._refresh_renderer_badge()
+            if atype == "material":
+                msg = apply_material_to_viewport_cursor(blk, lib_root, screen_x, screen_y)
+            elif atype == "hdri":
+                msg = apply_hdri_in_max(
+                    blk,
+                    lib_root,
+                    rotation_deg=self.hdri_rot_spin.value(),
+                    multiplier=self.hdri_mult_spin.value(),
+                )
+            else:
+                return
+            self.collections_mgr.record_recent(blk.get("id", ""))
+            self.status_lbl.setText(f"Dropped: {msg}")
+        except Exception as exc:
+            self.status_lbl.setText(f"Drop apply error: {exc}")
 
     def _on_thumb_size_changed(self, val: int) -> None:
         self.delegate.set_card_size(val)
@@ -2946,6 +3068,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         if mode == self.browse_mode:
             return
         self.browse_mode = mode
+        self.settings["last_browse_mode"] = mode
+        self._save_user_settings()
         is_blocks = (mode == "blocks")
         allow_ai = self._ai_allowed_for_current_user()
         self.ai_search_btn.setVisible(is_blocks and allow_ai)
@@ -2995,6 +3119,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
     def _set_source_filter(self, mode: str) -> None:
         self.source_filter = mode
+        self.settings["last_source_filter"] = mode
+        self._save_user_settings()
         self.src_cloud_btn.setIcon(
             make_vector_icon("cloud", PALETTE["text_on_accent"] if mode == "CLOUD" else PALETTE["accent"], 13)
         )
@@ -3313,17 +3439,59 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 )
             elif cmd == "download-block":
                 local_entry = obj.get("local_entry")
-                self.reload_index()
                 if local_entry:
+                    scroll_val = self.grid_view.verticalScrollBar().value()
                     local_entry_copy = dict(local_entry)
                     local_entry_copy["source"] = "local"
-                    self.status_lbl.setText(f"Downloaded '{local_entry_copy.get('name', '')}' to local library.")
+                    local_entry_copy["downloaded_local"] = True
+                    dl_cid = str(
+                        (self._tg_active_task or {}).get("target_id")
+                        or local_entry_copy.get("cloud_id")
+                        or local_entry_copy.get("id")
+                        or ""
+                    )
+                    new_id = str(local_entry_copy.get("id") or dl_cid)
+
+                    def _patch_in_place(items: List[dict]) -> bool:
+                        patched = False
+                        for it in items:
+                            if dl_cid and (it.get("cloud_id") == dl_cid or it.get("id") == dl_cid):
+                                prev_previews = it.get("preview_images")
+                                it.update(local_entry_copy)
+                                it["source"] = "local"
+                                it["downloaded_local"] = True
+                                it["downloaded_local_id"] = new_id
+                                if not it.get("preview_images") and prev_previews:
+                                    it["preview_images"] = prev_previews
+                                patched = True
+                        return patched
+
+                    _patch_in_place(self.all_blocks)
+                    _patch_in_place(self.all_assets)
+                    in_grid = _patch_in_place(self.filtered_blocks)
+                    if not in_grid:
+                        if local_entry_copy.get("asset_type"):
+                            self.all_assets.append(local_entry_copy)
+                        else:
+                            self.all_blocks.append(local_entry_copy)
+                    self.model.notify_block_updated(dl_cid)
+                    self.model.notify_block_updated(new_id)
+                    self.grid_view.viewport().update()
+                    self.grid_view.verticalScrollBar().setValue(scroll_val)
+
+                    self.status_lbl.setText(f"Downloaded '{local_entry_copy.get('name', '')}' to local library ✓")
+                    canon = self._find_canonical_block(local_entry_copy)
+                    if self.current_block and (
+                        self.current_block.get("cloud_id") == dl_cid or self.current_block.get("id") == dl_cid
+                    ):
+                        self.current_block = canon
+                        self._refresh_inspector()
                     if self._tg_active_task and self._tg_active_task.get("replace_after"):
-                        self.current_block = self._find_canonical_block(local_entry_copy)
+                        self.current_block = canon
                         self._refresh_inspector()
                         self.replace_selected_block()
                     elif self._tg_active_task and self._tg_active_task.get("merge_after"):
-                        self.current_block = self._find_canonical_block(local_entry_copy)
+                        self.current_block = canon
                         self._refresh_inspector()
                         self.apply_or_merge_current()
 
@@ -3958,7 +4126,12 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             all_item = QtWidgets.QListWidgetItem(f"All Materials  ({len(scoped)})")
             all_item.setData(ItemDataRole.UserRole, "ALL")
             self.cat_list.addItem(all_item)
-            select_row = 0
+            recent_set = set(self.collections_mgr.get_recent())
+            rec_count = sum(1 for a in scoped if a.get("id", "") in recent_set)
+            rec_item = QtWidgets.QListWidgetItem(f"Recent  ({rec_count})")
+            rec_item.setData(ItemDataRole.UserRole, "__RECENT__")
+            self.cat_list.addItem(rec_item)
+            select_row = 1 if prev_cat == "__RECENT__" else 0
             for mcat in MATERIAL_CATEGORIES:
                 item = QtWidgets.QListWidgetItem(f"{mcat}  ({counts.get(mcat, 0)})")
                 item.setData(ItemDataRole.UserRole, mcat)
@@ -3978,7 +4151,12 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             all_item = QtWidgets.QListWidgetItem(f"All  ({len(scoped)})")
             all_item.setData(ItemDataRole.UserRole, "ALL")
             self.cat_list.addItem(all_item)
-            select_row = 0
+            recent_set = set(self.collections_mgr.get_recent())
+            rec_count = sum(1 for a in scoped if a.get("id", "") in recent_set)
+            rec_item = QtWidgets.QListWidgetItem(f"Recent  ({rec_count})")
+            rec_item.setData(ItemDataRole.UserRole, "__RECENT__")
+            self.cat_list.addItem(rec_item)
+            select_row = 1 if prev_cat == "__RECENT__" else 0
             for sub in sorted(counts.keys(), key=str.lower):
                 item = QtWidgets.QListWidgetItem(f"{sub}  ({counts[sub]})")
                 item.setData(ItemDataRole.UserRole, sub)
@@ -3993,6 +4171,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         scoped = self._source_filtered_blocks()
         counts = Counter(b.get("category", "_99_Needs_Visual_Check") for b in scoped)
         fav_count = sum(1 for b in scoped if self.collections_mgr.is_favorite(b.get("id", "")))
+        recent_set = set(self.collections_mgr.get_recent())
+        rec_count = sum(1 for b in scoped if b.get("id", "") in recent_set)
 
         self.cat_list.blockSignals(True)
         self.cat_list.clear()
@@ -4005,12 +4185,16 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         fav_item.setData(ItemDataRole.UserRole, "FAVORITES")
         self.cat_list.addItem(fav_item)
 
+        rec_item = QtWidgets.QListWidgetItem(f"Recent  ({rec_count})")
+        rec_item.setData(ItemDataRole.UserRole, "__RECENT__")
+        self.cat_list.addItem(rec_item)
+
         ordered_cats = list(CATEGORY_ORDER)
         for extra in sorted(counts.keys()):
             if extra not in ordered_cats:
                 ordered_cats.append(extra)
 
-        select_row = 0 if prev_cat != "FAVORITES" else 1
+        select_row = 1 if prev_cat == "FAVORITES" else (2 if prev_cat == "__RECENT__" else 0)
         for cat in ordered_cats:
             cnt = counts.get(cat, 0)
             if cnt == 0 and (cat in ("_98_Exact_Duplicates", "_99_Needs_Visual_Check") or cat not in BLOCK_CATEGORIES):
@@ -4062,6 +4246,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self.collections_list.setCurrentRow(-1)
         self.collections_list.blockSignals(False)
         self.export_moodboard_btn.setVisible(False)
+        self.settings["last_category"] = self._selected_category()
+        self._save_user_settings()
         self._apply_filters()
 
     def _on_collection_row_changed(self, row: int) -> None:
@@ -4266,9 +4452,14 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         if self.browse_mode != "blocks":
             query_words = [w.strip().lower() for w in self.search_edit.text().split() if w.strip()]
             scoped = self._source_filtered_assets(self.browse_mode)
+            recent_ids = self.collections_mgr.get_recent()
+            recent_rank = {rid: idx for idx, rid in enumerate(recent_ids)}
             matched: List[dict] = []
             for item in scoped:
-                if cat != "ALL":
+                if cat == "__RECENT__":
+                    if item.get("id", "") not in recent_rank:
+                        continue
+                elif cat != "ALL":
                     if self.browse_mode == "material":
                         if self._resolve_material_category(item) != cat:
                             continue
@@ -4323,6 +4514,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             else None
         )
 
+        recent_ids = self.collections_mgr.get_recent()
+        recent_rank = {rid: idx for idx, rid in enumerate(recent_ids)}
         matched: List[dict] = []
         for blk in scoped:
             if col_ids is not None:
@@ -4330,6 +4523,9 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                     continue
             elif cat == "FAVORITES":
                 if not self.collections_mgr.is_favorite(blk.get("id", "")):
+                    continue
+            elif cat == "__RECENT__":
+                if blk.get("id", "") not in recent_rank:
                     continue
             elif cat != "ALL" and blk.get("category") != cat:
                 continue
@@ -4605,6 +4801,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             else:
                 self.merge_selected_block()
                 return
+            self.collections_mgr.record_recent(blk.get("id", ""))
             self.status_lbl.setText(msg)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, "Apply Asset Failed", str(exc))
@@ -5422,8 +5619,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 bottom_center_pivot=self.chk_bottom_pivot.isChecked(),
                 auto_assign_layer=self.chk_assign_layer.isChecked(),
                 smart_place_after_merge=self.chk_smart_place.isChecked(),
+                auto_check_unit_scale=self.chk_unit_scale.isChecked(),
             )
             self._persist_block_metrics(blk, result.get("dimensions_cm"), int(result.get("poly_count") or 0))
+            self.collections_mgr.record_recent(blk.get("id", ""))
 
             msg = f"Merged '{blk.get('name', '')}' ({result['merged_count']} obj"
             if result.get("proxy_used"):
@@ -5448,7 +5647,11 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             warnings = result.get("warnings") or []
             if warnings:
                 QtWidgets.QApplication.restoreOverrideCursor()
-                QtWidgets.QMessageBox.warning(self, "Chaos Vantage Check", "\n".join(warnings))
+                QtWidgets.QMessageBox.warning(self, "Chaos Vantage / Unit Check", "\n".join(warnings))
+        except CorruptArchiveError as exc:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self._show_corrupt_archive_dialog(blk, exc)
+            self.status_lbl.setText(f"Corrupt archive: {exc.archive_path.name}")
         except Exception as exc:
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.critical(self, "Merge Failed", str(exc))
@@ -5505,8 +5708,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 proxy_face_threshold=self.spin_proxy_faces.value(),
                 clean_merged_block=self.chk_clean_block.isChecked(),
                 auto_assign_layer=self.chk_assign_layer.isChecked(),
+                auto_check_unit_scale=self.chk_unit_scale.isChecked(),
             )
             self._persist_block_metrics(blk, result.get("dimensions_cm"), int(result.get("poly_count") or 0))
+            self.collections_mgr.record_recent(blk.get("id", ""))
             n_rep = int(result.get("replaced_count") or 1)
             msg = f"Replaced {n_rep} target(s) with '{blk.get('name', '')}'"
             if result.get("layer_name"):
@@ -5518,7 +5723,11 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             warnings = result.get("warnings") or []
             if warnings:
                 QtWidgets.QApplication.restoreOverrideCursor()
-                QtWidgets.QMessageBox.warning(self, "Chaos Vantage Check", "\n".join(warnings))
+                QtWidgets.QMessageBox.warning(self, "Chaos Vantage / Unit Check", "\n".join(warnings))
+        except CorruptArchiveError as exc:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self._show_corrupt_archive_dialog(blk, exc)
+            self.status_lbl.setText(f"Corrupt archive: {exc.archive_path.name}")
         except Exception as exc:
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.warning(self, "Replace Selected", str(exc))
@@ -5526,6 +5735,29 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         finally:
             while QtWidgets.QApplication.overrideCursor() is not None:
                 QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _show_corrupt_archive_dialog(self, blk: dict, exc: CorruptArchiveError) -> None:
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Corrupt or Incomplete Archive")
+        box.setText(
+            f"The archive appears damaged or incomplete:\n{exc.archive_path.name}\n\n"
+            "الملف معطوب أو التحميل غير مكتمل."
+        )
+        open_btn = box.addButton("Open Folder", QtWidgets.QMessageBox.ActionRole)
+        cid = blk.get("cloud_id") or ""
+        redl_btn = None
+        if cid or blk.get("downloaded_local"):
+            redl_btn = box.addButton("Re-download", QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Ok)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked == open_btn:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(exc.archive_path.parent)))
+        elif redl_btn is not None and clicked == redl_btn:
+            target_cid = cid or blk.get("id", "")
+            if target_cid:
+                self._enqueue_tg_task("download-block", target_cid, merge_after=True)
 
 
 class LibraryBrowserDock(QtWidgets.QDockWidget):

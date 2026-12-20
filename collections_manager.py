@@ -38,6 +38,7 @@ class CollectionsManager:
         self.shared_json_path = Path(shared_json_path) if shared_json_path else None
         self.can_edit_shared = bool(can_edit_shared)
         self.favorites: List[str] = []
+        self.recent: List[str] = []
         self.collections: Dict[str, List[str]] = {}
         self._shared_collections: Dict[str, List[str]] = {}
         self.load()
@@ -47,6 +48,7 @@ class CollectionsManager:
             try:
                 data = json.loads(self.json_path.read_text(encoding="utf-8"))
                 self.favorites = list(dict.fromkeys(str(x) for x in data.get("favorites", []) if x))
+                self.recent = list(dict.fromkeys(str(x) for x in data.get("recent", []) if x))[:30]
                 raw_cols = data.get("collections", {}) or {}
                 self.collections = {
                     str(k): list(dict.fromkeys(str(x) for x in v if x))
@@ -55,9 +57,11 @@ class CollectionsManager:
                 }
             except Exception:
                 self.favorites = []
+                self.recent = []
                 self.collections = {}
         else:
             self.favorites = []
+            self.recent = []
             self.collections = {}
 
         if self.shared_json_path and self.shared_json_path.is_file():
@@ -78,12 +82,24 @@ class CollectionsManager:
         payload = {
             "schema_version": 1,
             "favorites": self.favorites,
+            "recent": self.recent[:30],
             "collections": self.collections,
         }
         self.json_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.json_path.with_suffix(".tmp.json")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(self.json_path))
+
+    def record_recent(self, item_id: str, max_items: int = 30) -> None:
+        sid = str(item_id or "").strip()
+        if not sid:
+            return
+        self.recent = [sid] + [x for x in self.recent if x != sid]
+        self.recent = self.recent[:max_items]
+        self.save()
+
+    def get_recent(self) -> List[str]:
+        return list(self.recent)
 
     def save_shared(self) -> None:
         if not self.shared_json_path or not self.can_edit_shared:

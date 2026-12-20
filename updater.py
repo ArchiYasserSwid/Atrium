@@ -19,7 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "ArchiYasserSwid/Atrium"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"

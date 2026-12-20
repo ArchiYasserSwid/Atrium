@@ -109,6 +109,34 @@ def _run_silent(cmd: Sequence[str]) -> Tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
+class CorruptArchiveError(RuntimeError):
+    """Raised when all extraction backends fail on a damaged or incomplete archive."""
+
+    def __init__(self, archive_path: Path, detail: str = "") -> None:
+        self.archive_path = Path(archive_path)
+        self.detail = detail
+        super().__init__(
+            f"Archive is corrupt or download is incomplete: {self.archive_path.name}"
+            + (f"\n{detail}" if detail else "")
+        )
+
+
+def _detect_archive_magic(archive_path: Path) -> str:
+    """Detect real archive format from header magic bytes (.zip, .7z, .rar, or '')."""
+    try:
+        with archive_path.open("rb") as f:
+            hdr = f.read(16)
+    except OSError:
+        return ""
+    if hdr.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return ".zip"
+    if hdr.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return ".7z"
+    if hdr.startswith(b"Rar!\x1a\x07"):
+        return ".rar"
+    return ""
+
+
 def _extract_with_zipfile(archive_path: Path, dest_dir: Path) -> None:
     """Safely extract .zip archives using stdlib zipfile with zip-slip protection."""
     dest_resolved = dest_dir.resolve()
@@ -157,7 +185,7 @@ def ensure_extracted(
 ) -> Path:
     """
     Extract archive_path to <extracted_cache_root>/<block_id>/ if not already cached.
-    Returns the extracted directory Path.
+    Uses magic-byte detection and automatic 7-Zip fallback if UnRAR fails (e.g. code 13).
     """
     if not archive_path.is_file():
         raise FileNotFoundError(f"Archive file not found: {archive_path}")
@@ -169,33 +197,42 @@ def ensure_extracted(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     ext_l = archive_path.suffix.lower()
+    magic_ext = _detect_archive_magic(archive_path)
+    effective_ext = magic_ext or ext_l
+    tools = detect_archive_tools()
+    last_err = ""
 
-    if ext_l == ".zip":
+    if effective_ext == ".zip":
         try:
             _extract_with_zipfile(archive_path, dest_dir)
             marker.write_text("ok\n", encoding="utf-8")
             return dest_dir
-        except (NotImplementedError, zipfile.BadZipFile, RuntimeError):
-            # Fallback to 7z/WinRAR if zip uses unsupported compression method
-            tools = detect_archive_tools()
-            cli = tools.preferred_for(ext_l, custom_extractor)
-            if not cli:
-                raise
-            _extract_with_cli(cli, archive_path, dest_dir)
-            marker.write_text("ok\n", encoding="utf-8")
-            return dest_dir
+        except (NotImplementedError, zipfile.BadZipFile, RuntimeError) as exc:
+            last_err = str(exc)
 
-    tools = detect_archive_tools()
-    cli = tools.preferred_for(ext_l, custom_extractor)
-    if not cli:
+    cli_candidates: List[str] = []
+    primary = tools.preferred_for(effective_ext, custom_extractor)
+    if primary:
+        cli_candidates.append(primary)
+    for extra in (tools.seven_zip, tools.winrar, tools.unrar):
+        if extra and extra not in cli_candidates:
+            cli_candidates.append(extra)
+
+    if not cli_candidates and effective_ext != ".zip":
         raise RuntimeError(
             f"No extractor tool found for '{ext_l}' archive. "
             "Please install 7-Zip or WinRAR, or set the executable path in Settings."
         )
 
-    _extract_with_cli(cli, archive_path, dest_dir)
-    marker.write_text("ok\n", encoding="utf-8")
-    return dest_dir
+    for cli in cli_candidates:
+        try:
+            _extract_with_cli(cli, archive_path, dest_dir)
+            marker.write_text("ok\n", encoding="utf-8")
+            return dest_dir
+        except Exception as exc:
+            last_err = str(exc)
+
+    raise CorruptArchiveError(archive_path, last_err)
 
 
 def find_max_files(folder_dir: Path) -> List[Path]:
@@ -817,6 +854,7 @@ def merge_cached_proxy_in_max(
     bottom_center_pivot: bool = True,
     auto_assign_layer: bool = True,
     smart_place_after_merge: bool = False,
+    auto_check_unit_scale: bool = True,
 ) -> dict:
     """Load a cached .cgeo or .vrmesh proxy into the active 3ds Max scene cleanly."""
     try:
@@ -1102,6 +1140,45 @@ def _finalize_cloned_block(
     return root_nodes, cloned_nodes, grouped_name, layer_name
 
 
+def _check_and_fix_unit_scale(rt, nodes: List[object], block_category: str = "") -> str:
+    """
+    Detect obvious 10x/100x unit-scale mismatches (e.g., mm/m imported into cm scene)
+    for furniture/decor blocks and rescale non-scene blocks cleanly.
+    """
+    if not nodes or str(block_category).startswith("10_"):
+        return ""
+    dims_cm = _compute_dimensions_cm(rt, nodes)
+    if not dims_cm:
+        return ""
+    max_cm = max(dims_cm)
+    scale_factor = 1.0
+    note = ""
+    if max_cm > 2500.0:
+        scale_factor = 0.1 if max_cm < 12000.0 else 0.01
+        note = f"Unit scale auto-adjusted x{scale_factor:g} (oversized {max_cm:.0f}cm)"
+    elif max_cm > 0.0 and max_cm < 12.0 and not str(block_category).startswith("05_"):
+        scale_factor = 10.0 if max_cm >= 1.5 else 100.0
+        note = f"Unit scale auto-adjusted x{scale_factor:g} (undersized {max_cm:.1f}cm)"
+    if scale_factor == 1.0:
+        return ""
+
+    bbox = _compute_nodes_bbox(rt, nodes)
+    pivot = rt.Point3((bbox[0] + bbox[3]) * 0.5, (bbox[1] + bbox[4]) * 0.5, bbox[2]) if bbox else rt.Point3(0, 0, 0)
+    top_nodes = [n for n in nodes if rt.isValidNode(n) and (getattr(n, "parent", None) is None or n.parent not in nodes)]
+    for n in top_nodes:
+        try:
+            pos = n.pos
+            n.scale = rt.Point3(n.scale.x * scale_factor, n.scale.y * scale_factor, n.scale.z * scale_factor)
+            n.pos = rt.Point3(
+                pivot.x + (pos.x - pivot.x) * scale_factor,
+                pivot.y + (pos.y - pivot.y) * scale_factor,
+                pivot.z + (pos.z - pivot.z) * scale_factor,
+            )
+        except Exception:
+            pass
+    return note
+
+
 def _merge_and_prepare_temp(
     rt: object,
     max_file: Path,
@@ -1117,6 +1194,7 @@ def _merge_and_prepare_temp(
     auto_proxy: bool = False,
     proxy_face_threshold: int = 150000,
     clean_merged_block: bool = True,
+    auto_check_unit_scale: bool = True,
 ) -> dict:
     """
     Phase A (intended to run inside `with pymxs.undo(False):`):
@@ -1177,8 +1255,12 @@ def _merge_and_prepare_temp(
         converted_msg = convert_materials_to_active_renderer(rt, temp_nodes, active_renderer)
 
     warnings: List[str] = []
+    if auto_check_unit_scale and temp_nodes:
+        unit_note = _check_and_fix_unit_scale(rt, temp_nodes, block_category)
+        if unit_note:
+            warnings.append(unit_note)
     if vantage_ready_check and temp_nodes:
-        warnings = check_vantage_compatibility(rt, temp_nodes)
+        warnings.extend(check_vantage_compatibility(rt, temp_nodes))
 
     total_faces = _count_nodes_faces(rt, temp_nodes) if temp_nodes else 0
     dimensions_cm = _compute_dimensions_cm(rt, temp_nodes) if temp_nodes else None
@@ -1240,6 +1322,7 @@ def merge_into_3ds_max(
     bottom_center_pivot: bool = True,
     auto_assign_layer: bool = True,
     smart_place_after_merge: bool = False,
+    auto_check_unit_scale: bool = True,
 ) -> dict:
     """
     Merge max_file with full Ctrl+Z Undo support:
@@ -1271,6 +1354,7 @@ def merge_into_3ds_max(
             auto_proxy=auto_proxy,
             proxy_face_threshold=proxy_face_threshold,
             clean_merged_block=clean_merged_block,
+            auto_check_unit_scale=auto_check_unit_scale,
         )
 
     temp_nodes: List[object] = list(prep.pop("_temp_nodes", []))
@@ -1372,6 +1456,7 @@ def replace_selected_in_3ds_max(
     proxy_face_threshold: int = 150000,
     clean_merged_block: bool = True,
     auto_assign_layer: bool = True,
+    auto_check_unit_scale: bool = True,
 ) -> dict:
     """
     Replace all selected object(s)/group(s) with full single-step Ctrl+Z Undo:
@@ -1434,6 +1519,7 @@ def replace_selected_in_3ds_max(
             auto_proxy=auto_proxy,
             proxy_face_threshold=proxy_face_threshold,
             clean_merged_block=clean_merged_block,
+            auto_check_unit_scale=auto_check_unit_scale,
         )
 
     temp_nodes: List[object] = list(prep.pop("_temp_nodes", []))

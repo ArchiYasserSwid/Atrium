@@ -992,6 +992,7 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
             chosen = mats_list[0]
 
         sel = list(rt.selection)
+        _assign_to_material_slot(rt, chosen)
         if sel and (mat_name_in_lib or len(mats_list) == 1):
             for obj in sel:
                 try:
@@ -999,11 +1000,12 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
                 except Exception:
                     pass
             rt.redrawViews()
-            return f"Assigned '{chosen.name}' from {mat_path.name} to {len(sel)} object(s)."
+            return f"Assigned '{chosen.name}' from {mat_path.name} to {len(sel)} object(s) & Material Slot."
 
         _place_in_slate_editor(rt, mats_list[:20])
+        _apply_to_preview_sphere(rt, chosen)
         rt.redrawViews()
-        return f"Loaded {len(mats_list)} material(s) from '{mat_path.name}' into Slate Material Editor."
+        return f"Loaded '{chosen.name}' into Material Slot & Preview Sphere ({PREVIEW_SPHERE_NAME})."
 
     # PBR Folder assembly
     folder_abs = (library_root / (asset.get("folder_path") or asset["file_path"])).resolve()
@@ -1095,6 +1097,7 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
             mtl.displacement_map = _make_tex_node(rt, "Other", library_root / channels["displacement"], linear=True)
 
     sel = list(rt.selection)
+    _assign_to_material_slot(rt, mtl)
     if sel:
         for obj in sel:
             try:
@@ -1102,8 +1105,108 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
             except Exception:
                 pass
         rt.redrawViews()
-        return f"Created & assigned {rt.classOf(mtl)} '{mat_name}' to {len(sel)} object(s)."
+        return f"Created & assigned {rt.classOf(mtl)} '{mat_name}' to {len(sel)} object(s) & Material Slot."
 
     _place_in_slate_editor(rt, [mtl])
+    _apply_to_preview_sphere(rt, mtl)
     rt.redrawViews()
-    return f"Created {rt.classOf(mtl)} '{mat_name}' in Slate Material Editor."
+    return f"Created {rt.classOf(mtl)} '{mat_name}' in Material Slot & Preview Sphere ({PREVIEW_SPHERE_NAME})."
+
+
+PREVIEW_SPHERE_NAME = "Atrium_Material_Preview"
+
+
+def _assign_to_material_slot(rt, mtl) -> int:
+    """Place mtl into the first unused Material Editor slot (1..24) or active slot, and show map in viewport."""
+    try:
+        rt.showTextureMap(mtl, True)
+    except Exception:
+        pass
+    chosen_idx = 1
+    try:
+        active_idx = int(getattr(rt, "activeMeditSlot", 1) or 1)
+        chosen_idx = active_idx
+        scene_mats = {getattr(n, "material", None) for n in rt.objects}
+        for idx in range(1, 25):
+            slot_m = rt.meditMaterials[idx]
+            slot_name = str(getattr(slot_m, "name", "") or "")
+            if slot_m not in scene_mats and (
+                "default" in slot_name.lower() or slot_name.startswith(("01 - ", "02 - ", "03 - ", "Material #"))
+            ):
+                chosen_idx = idx
+                break
+        rt.meditMaterials[chosen_idx] = mtl
+        try:
+            rt.activeMeditSlot = chosen_idx
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return chosen_idx
+
+
+def _apply_to_preview_sphere(rt, mtl) -> None:
+    """Reuse or create Atrium_Material_Preview sphere with UVW Map and assign mtl."""
+    sphere = rt.getNodeByName(PREVIEW_SPHERE_NAME)
+    if sphere is None or not rt.isValidNode(sphere):
+        sphere = rt.Sphere(name=PREVIEW_SPHERE_NAME, radius=40.0, segs=48, mapcoords=True)
+        try:
+            sphere.pos = rt.Point3(0.0, 0.0, 40.0)
+        except Exception:
+            pass
+        try:
+            uvw = rt.UVWMap(maptype=2)
+            rt.addModifier(sphere, uvw)
+        except Exception:
+            pass
+    try:
+        sphere.material = mtl
+        rt.showTextureMap(mtl, True)
+    except Exception:
+        pass
+
+
+def delete_material_preview_sphere() -> bool:
+    """Delete Atrium_Material_Preview sphere from the active 3ds Max scene if present."""
+    rt = _get_rt()
+    sphere = rt.getNodeByName(PREVIEW_SPHERE_NAME)
+    if sphere is not None and rt.isValidNode(sphere):
+        rt.delete(sphere)
+        rt.redrawViews()
+        return True
+    return False
+
+
+def apply_material_to_viewport_cursor(
+    asset: dict,
+    library_root: Path,
+    screen_x: int,
+    screen_y: int,
+) -> str:
+    """
+    Apply material on drop: if a scene object is under/selected in the viewport,
+    assign to it; otherwise assign to Material Slot & Atrium_Material_Preview sphere.
+    """
+    rt = _get_rt()
+    picked = None
+    try:
+        # Attempt viewport hit-test via MaxScript mapScreenToView ray
+        ms_cmd = (
+            "try ("
+            "local r = mapScreenToView mouse.pos 0;"
+            "local hits = intersectRayScene r;"
+            "if hits.count > 0 then hits[1][1] else undefined"
+            ") catch (undefined)"
+        )
+        cand = rt.execute(ms_cmd)
+        if cand is not None and rt.isValidNode(cand):
+            picked = cand
+    except Exception:
+        picked = None
+
+    if picked is not None:
+        try:
+            rt.select(picked)
+        except Exception:
+            pass
+    return apply_material_in_max(asset, library_root)
