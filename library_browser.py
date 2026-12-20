@@ -2902,39 +2902,70 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self._save_user_settings()
 
     def _restore_last_ui_state(self) -> None:
-        mode = self.browse_mode
-        is_blocks = (mode == "blocks")
-        for k, btn in self.mode_buttons.items():
-            btn.blockSignals(True)
-            btn.setChecked(k == mode)
-            btn.blockSignals(False)
-        for m_key, m_icon in (("blocks", "cube"), ("ies", "light"), ("hdri", "sun"), ("material", "sphere")):
-            btn = self.mode_buttons.get(m_key)
-            if btn is not None:
-                btn.setIcon(make_vector_icon(m_icon, PALETTE["text_on_accent"] if m_key == mode else PALETTE["text_secondary"], 14))
-        for k, btn in self.source_buttons.items():
-            btn.blockSignals(True)
-            btn.setChecked(k == self.source_filter)
-            btn.blockSignals(False)
-        self.col_box.setVisible(is_blocks)
-        self.opts_box.setVisible(is_blocks)
-        self.replace_btn.setVisible(is_blocks)
-        self.ies_box.setVisible(mode == "ies")
-        self.hdri_box.setVisible(mode == "hdri")
-        self.mat_box.setVisible(mode == "material")
-        supports_color = mode in ("blocks", "material")
-        self.color_filter_btn.setVisible(supports_color)
-        self.color_bar_frame.setVisible(supports_color and self.color_filter_btn.isChecked())
+        try:
+            mode = self.browse_mode
+            is_blocks = (mode == "blocks")
+            mode_btns = getattr(self, "mode_buttons", None) or {}
+            for k, btn in mode_btns.items():
+                if btn is not None:
+                    btn.blockSignals(True)
+                    btn.setChecked(k == mode)
+                    btn.blockSignals(False)
+            for m_key, m_icon in (("blocks", "cube"), ("ies", "light"), ("hdri", "sun"), ("material", "sphere")):
+                btn = mode_btns.get(m_key)
+                if btn is not None:
+                    btn.setIcon(
+                        make_vector_icon(
+                            m_icon,
+                            PALETTE["text_on_accent"] if m_key == mode else PALETTE["text_secondary"],
+                            14,
+                        )
+                    )
+            for btn, k in (
+                (getattr(self, "src_all_btn", None), "ALL"),
+                (getattr(self, "src_local_btn", None), "LOCAL"),
+                (getattr(self, "src_cloud_btn", None), "CLOUD"),
+            ):
+                if btn is not None:
+                    btn.blockSignals(True)
+                    btn.setChecked(k == self.source_filter)
+                    btn.blockSignals(False)
+            for attr, vis in (
+                ("col_box", is_blocks),
+                ("opts_box", is_blocks),
+                ("replace_btn", is_blocks),
+                ("ies_box", mode == "ies"),
+                ("hdri_box", mode == "hdri"),
+                ("mat_box", mode == "material"),
+            ):
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setVisible(vis)
+            supports_color = mode in ("blocks", "material")
+            cfb = getattr(self, "color_filter_btn", None)
+            cbf = getattr(self, "color_bar_frame", None)
+            if cfb is not None:
+                cfb.setVisible(supports_color)
+            if cbf is not None and cfb is not None:
+                cbf.setVisible(supports_color and cfb.isChecked())
+        except Exception:
+            pass
 
     def _restore_last_category_selection(self) -> None:
-        last_cat = str(self.settings.get("last_category") or "ALL")
-        if not last_cat or last_cat == "ALL":
-            return
-        for row in range(self.cat_list.count()):
-            it = self.cat_list.item(row)
-            if it is not None and it.data(ItemDataRole.UserRole) == last_cat:
-                self.cat_list.setCurrentRow(row)
-                break
+        try:
+            last_cat = str(self.settings.get("last_category") or "ALL")
+            if not last_cat or last_cat == "ALL":
+                return
+            cat_list = getattr(self, "cat_list", None)
+            if cat_list is None:
+                return
+            for row in range(cat_list.count()):
+                it = cat_list.item(row)
+                if it is not None and it.data(ItemDataRole.UserRole) == last_cat:
+                    cat_list.setCurrentRow(row)
+                    break
+        except Exception:
+            pass
 
     def _delete_preview_sphere_clicked(self) -> None:
         try:
