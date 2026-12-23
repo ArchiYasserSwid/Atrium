@@ -3010,23 +3010,16 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             traceback.print_exc(file=sys.stderr)
 
     def _count_recent_matches(self) -> int:
-        if self.browse_mode == "blocks":
-            pool = self._all_recent_pool()
-        else:
-            pool = [a for a in self.all_assets if a.get("asset_type") == self.browse_mode]
+        pool = self._recent_pool_for_active_tab()
         return sum(1 for it in pool if self.collections_mgr.match_recent_rank(it) is not None)
 
-    def _all_recent_pool(self) -> List[dict]:
-        seen_ids: Set[str] = set()
-        pool: List[dict] = []
-        for it in self.all_blocks + self.all_assets:
-            uid = str(it.get("id") or it.get("cloud_id") or "")
-            if uid and uid in seen_ids:
-                continue
-            if uid:
-                seen_ids.add(uid)
-            pool.append(it)
-        return pool
+    def _recent_pool_for_active_tab(self) -> List[dict]:
+        if self.browse_mode == "blocks":
+            return [
+                b for b in self.all_blocks
+                if not b.get("asset_type") or b.get("asset_type") == "block"
+            ]
+        return [a for a in self.all_assets if a.get("asset_type") == self.browse_mode]
 
     def _refresh_renderer_badge(self) -> None:
         ren = detect_active_renderer()
@@ -3203,7 +3196,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         if self.source_filter == "LOCAL":
             return [a for a in scoped if a.get("source", "local") != "cloud"]
         if self.source_filter == "CLOUD":
-            return [a for a in scoped if a.get("source") == "cloud"]
+            return [a for a in scoped if a.get("source") == "cloud" or a.get("was_cloud")]
         return scoped
 
     def _set_source_filter(self, mode: str) -> None:
@@ -3547,10 +3540,25 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                         for it in items:
                             if dl_cid and (it.get("cloud_id") == dl_cid or it.get("id") == dl_cid):
                                 prev_previews = it.get("preview_images")
+                                orig_cat = it.get("category")
+                                orig_subcat = it.get("subcategory")
+                                orig_cloud_id = it.get("cloud_id") or dl_cid
+                                orig_channel = it.get("channel_title")
+                                orig_was_cloud = (it.get("source") == "cloud") or bool(it.get("was_cloud"))
                                 it.update(local_entry_copy)
                                 it["source"] = "local"
                                 it["downloaded_local"] = True
                                 it["downloaded_local_id"] = new_id
+                                if orig_was_cloud:
+                                    it["was_cloud"] = True
+                                if orig_cloud_id:
+                                    it["cloud_id"] = orig_cloud_id
+                                if orig_channel:
+                                    it["channel_title"] = orig_channel
+                                if orig_cat:
+                                    it["category"] = orig_cat
+                                if orig_subcat:
+                                    it["subcategory"] = orig_subcat
                                 if not it.get("preview_images") and prev_previews:
                                     it["preview_images"] = prev_previews
                                 patched = True
@@ -4190,7 +4198,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         if self.source_filter == "LOCAL":
             return [b for b in self.all_blocks if b.get("source", "local") != "cloud"]
         if self.source_filter == "CLOUD":
-            return [b for b in self.all_blocks if b.get("source") == "cloud"]
+            return [b for b in self.all_blocks if b.get("source") == "cloud" or b.get("was_cloud")]
         return self.all_blocks
 
     def _resolve_material_category(self, item: dict) -> str:
@@ -4606,7 +4614,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
         if cat == "__RECENT__" and self.active_collection is None:
             ranked_blks: List[Tuple[int, dict]] = []
-            for it in self._all_recent_pool():
+            for it in self._recent_pool_for_active_tab():
                 r = self.collections_mgr.match_recent_rank(it)
                 if r is not None:
                     ranked_blks.append((r, it))
@@ -4617,14 +4625,14 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             self.grid_view.setGridSize(QtCore.QSize(self.size_slider.value() + 18, self.size_slider.value() + 46))
             if not matched:
                 self.empty_grid_lbl.setText(
-                    "No recent items yet.\n"
-                    "Merge a block or apply a Material, HDRI, or IES light to see your last 30 used items here."
+                    "No recent blocks yet.\n"
+                    "Merge or replace a block to see your last 30 used blocks here."
                 )
                 self.empty_grid_lbl.setVisible(True)
-                self.status_lbl.setText("Recent: No recently used items yet.")
+                self.status_lbl.setText("Recent: No recently used blocks yet.")
             else:
                 self.empty_grid_lbl.setVisible(False)
-                self.status_lbl.setText(f"[Recent] Showing {len(matched)} most recently used item(s)")
+                self.status_lbl.setText(f"[Recent] Showing {len(matched)} most recently used block(s)")
             return
 
         self.empty_grid_lbl.setVisible(False)
