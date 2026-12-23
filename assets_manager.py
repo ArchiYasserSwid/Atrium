@@ -945,17 +945,26 @@ def _place_in_slate_editor(rt: object, materials: Sequence[object]) -> None:
         pass
 
 
-def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Optional[str] = None) -> str:
+def apply_material_in_max(
+    asset: dict,
+    library_root: Path,
+    mat_name_in_lib: Optional[str] = None,
+    extracted_cache_root: Optional[Path] = None,
+    custom_extractor: str = "",
+) -> str:
     """
-    Apply a PBR folder material or .mat library material to selected objects,
-    or open it in Slate Material Editor when nothing is selected.
+    Apply a PBR folder material, .mat library, .max material scene, or archive_pack
+    to selected objects, or preview 1 or more unique materials on Atrium_Material_Preview
+    spheres + Material Slots + Slate Material Editor.
     """
     rt = _get_rt()
     subtype = asset.get("subtype", "pbr_folder")
     renderer = detect_active_renderer()
+    file_rel = str(asset.get("file_path") or "")
+    file_ext = Path(file_rel).suffix.lower() if file_rel else ""
 
     if subtype == "sbsar":
-        sbsar_path = (library_root / asset["file_path"]).resolve()
+        sbsar_path = (library_root / file_rel).resolve()
         if not sbsar_path.is_file():
             raise FileNotFoundError(f"Substance .sbsar file not found: {sbsar_path}")
         _add_map_paths_in_max(rt, [sbsar_path.parent])
@@ -970,47 +979,72 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
             return f"Loaded Substance2 '{sbsar_path.name}' into Slate Material Editor."
         return f"Substance2 plugin not detected in Max; .sbsar saved at: {sbsar_path}"
 
-    if subtype == "mat_lib":
-        mat_path = (library_root / asset["file_path"]).resolve()
+    if subtype == "mat_lib" or file_ext == ".mat":
+        mat_path = (library_root / file_rel).resolve()
         if not mat_path.is_file():
             raise FileNotFoundError(f"Material file not found: {mat_path}")
         tex_dirs = [p for p in [mat_path.parent, *[d for d in mat_path.parent.rglob("*") if d.is_dir()]]]
         _add_map_paths_in_max(rt, tex_dirs)
-
-        mlib = rt.loadTempMaterialLibrary(str(mat_path))
-        if mlib is None or len(mlib) == 0:
+        mats_list = _collect_unique_materials_from_mat_lib(rt, mat_path)
+        if not mats_list:
             raise RuntimeError(f"No materials found inside: {mat_path.name}")
+        return _apply_materials_preview_and_slots(
+            rt,
+            mats_list,
+            mat_name_in_lib=mat_name_in_lib,
+            source_label=mat_path.name,
+        )
 
-        mats_list = list(mlib)
-        chosen = None
-        if mat_name_in_lib:
-            for m in mats_list:
-                if str(m.name) == mat_name_in_lib:
-                    chosen = m
-                    break
-        if chosen is None:
-            chosen = mats_list[0]
+    if subtype == "archive_pack" or file_ext in (".rar", ".zip", ".7z", ".max"):
+        src_path = (library_root / file_rel).resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Material pack not found: {src_path}")
+        if file_ext in (".rar", ".zip", ".7z"):
+            from extractor_merger import collect_texture_dirs, ensure_extracted
 
-        sel = list(rt.selection)
-        _assign_to_material_slot(rt, chosen)
-        if sel and (mat_name_in_lib or len(mats_list) == 1):
-            for obj in sel:
-                try:
-                    obj.material = chosen
-                except Exception:
-                    pass
-            rt.redrawViews()
-            return f"Assigned '{chosen.name}' from {mat_path.name} to {len(sel)} object(s) & Material Slot."
+            cache_root = extracted_cache_root or (library_root / "_extracted_cache")
+            aid = str(asset.get("id") or src_path.stem)
+            work_dir = ensure_extracted(aid, src_path, cache_root, custom_extractor=custom_extractor)
+            _add_map_paths_in_max(rt, collect_texture_dirs(work_dir) or [work_dir])
+        else:
+            work_dir = src_path.parent
+            _add_map_paths_in_max(rt, [work_dir, *[d for d in work_dir.rglob("*") if d.is_dir()]])
 
-        _place_in_slate_editor(rt, mats_list[:20])
-        _apply_to_preview_sphere(rt, chosen)
-        rt.redrawViews()
-        return f"Loaded '{chosen.name}' into Material Slot & Preview Sphere ({PREVIEW_SPHERE_NAME})."
+        mat_files = sorted(work_dir.rglob("*.mat"), key=lambda p: str(p).lower()) if work_dir.is_dir() else []
+        max_files = [src_path] if file_ext == ".max" else sorted(work_dir.rglob("*.max"), key=lambda p: str(p).lower())
 
-    # PBR Folder assembly
-    folder_abs = (library_root / (asset.get("folder_path") or asset["file_path"])).resolve()
-    if folder_abs.is_dir():
-        _add_map_paths_in_max(rt, [folder_abs, *[d for d in folder_abs.rglob("*") if d.is_dir()]])
+        collected_mats: List[object] = []
+        source_lbl = src_path.name
+        for mf in mat_files:
+            collected_mats.extend(_collect_unique_materials_from_mat_lib(rt, mf))
+            if collected_mats:
+                source_lbl = mf.name
+                break
+        if not collected_mats and max_files:
+            collected_mats = _extract_unique_materials_from_max_file(rt, max_files[0])
+            source_lbl = max_files[0].name
+        if collected_mats:
+            return _apply_materials_preview_and_slots(
+                rt,
+                collected_mats,
+                mat_name_in_lib=mat_name_in_lib,
+                source_label=source_lbl,
+            )
+
+        # Fallback to PBR channels inside extracted folder if no .mat / .max materials found
+        channels = detect_pbr_channels(work_dir) if work_dir.is_dir() else {}
+        if channels:
+            asset = dict(asset)
+            asset["channels"] = {k: str(v) for k, v in channels.items()}
+            asset["folder_path"] = str(work_dir)
+            folder_abs = work_dir
+        else:
+            raise RuntimeError(f"No .mat, .max materials, or PBR textures found inside: {src_path.name}")
+    else:
+        # PBR Folder assembly
+        folder_abs = (library_root / (asset.get("folder_path") or file_rel)).resolve()
+        if folder_abs.is_dir():
+            _add_map_paths_in_max(rt, [folder_abs, *[d for d in folder_abs.rglob("*") if d.is_dir()]])
 
     channels = asset.get("channels") or {}
     mat_name = sanitize_group_name(asset.get("name", "PBR_Material"))
@@ -1096,69 +1130,211 @@ def apply_material_in_max(asset: dict, library_root: Path, mat_name_in_lib: Opti
         if "displacement" in channels:
             mtl.displacement_map = _make_tex_node(rt, "Other", library_root / channels["displacement"], linear=True)
 
-    sel = list(rt.selection)
-    _assign_to_material_slot(rt, mtl)
-    if sel:
-        for obj in sel:
-            try:
-                obj.material = mtl
-            except Exception:
-                pass
-        rt.redrawViews()
-        return f"Created & assigned {rt.classOf(mtl)} '{mat_name}' to {len(sel)} object(s) & Material Slot."
-
-    _place_in_slate_editor(rt, [mtl])
-    _apply_to_preview_sphere(rt, mtl)
-    rt.redrawViews()
-    return f"Created {rt.classOf(mtl)} '{mat_name}' in Material Slot & Preview Sphere ({PREVIEW_SPHERE_NAME})."
+    return _apply_materials_preview_and_slots(rt, [mtl], source_label=mat_name)
 
 
 PREVIEW_SPHERE_NAME = "Atrium_Material_Preview"
+_STUDIO_IGNORE_PAT = re.compile(
+    r"(?:studio|backdrop|back_?ground|cyclorama|stage|floor|ground|plane|sky|dome|light|camera|env|hdr|shadow|catcher)",
+    re.IGNORECASE,
+)
 
 
-def _assign_to_material_slot(rt, mtl) -> int:
-    """Place mtl into the first unused Material Editor slot (1..24) or active slot, and show map in viewport."""
+def _dedupe_materials(mats: Sequence[object]) -> List[object]:
+    unique: List[object] = []
+    seen_names: Set[str] = set()
+    for m in mats:
+        if m is None:
+            continue
+        mname = str(getattr(m, "name", "") or "").strip()
+        key = mname.lower() if mname else str(id(m))
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        unique.append(m)
+    return unique
+
+
+def _collect_unique_materials_from_mat_lib(rt, mat_path: Path) -> List[object]:
     try:
-        rt.showTextureMap(mtl, True)
+        mlib = rt.loadTempMaterialLibrary(str(mat_path))
+    except Exception:
+        return []
+    if mlib is None:
+        return []
+    return _dedupe_materials(list(mlib))
+
+
+def _extract_unique_materials_from_max_file(rt, max_path: Path) -> List[object]:
+    """
+    Temporarily merge a .max material scene outside Undo, collect unique materials
+    from geometry nodes (ignoring lights/cameras/studio backdrops), then clean up.
+    """
+    import pymxs  # type: ignore
+
+    pre_handles: Set[int] = set()
+    for obj in rt.objects:
+        try:
+            pre_handles.add(int(obj.inode.handle))
+        except Exception:
+            pass
+    pre_layers: Set[str] = set()
+    try:
+        for i in range(int(rt.LayerManager.count)):
+            lyr = rt.LayerManager.getLayer(i)
+            if lyr is not None:
+                pre_layers.add(str(lyr.name))
     except Exception:
         pass
-    chosen_idx = 1
+
+    merged_nodes: List[object] = []
+    real_mats: List[object] = []
+    fallback_mats: List[object] = []
+    with pymxs.undo(False):
+        try:
+            ok = rt.mergeMAXFile(
+                str(max_path),
+                rt.name("autoRenameDups"),
+                rt.name("useMergedMtlDups"),
+                quiet=True,
+            )
+            if ok:
+                for obj in rt.objects:
+                    try:
+                        if int(obj.inode.handle) not in pre_handles:
+                            merged_nodes.append(obj)
+                    except Exception:
+                        pass
+                for obj in merged_nodes:
+                    try:
+                        if rt.superClassOf(obj) != rt.GeometryClass or rt.isGroupHead(obj):
+                            continue
+                    except Exception:
+                        continue
+                    mtl = getattr(obj, "material", None)
+                    if mtl is None:
+                        continue
+                    obj_name = str(getattr(obj, "name", "") or "")
+                    mtl_name = str(getattr(mtl, "name", "") or "")
+                    # Unwrap Multi/Sub-Object if present
+                    sub_mats: List[object] = []
+                    try:
+                        if hasattr(mtl, "materialList") and len(mtl.materialList) > 0:
+                            sub_mats = [sm for sm in list(mtl.materialList) if sm is not None]
+                    except Exception:
+                        sub_mats = []
+                    candidates = sub_mats if sub_mats else [mtl]
+                    for cm in candidates:
+                        cname = str(getattr(cm, "name", "") or "")
+                        if _STUDIO_IGNORE_PAT.search(obj_name) or _STUDIO_IGNORE_PAT.search(cname or mtl_name):
+                            fallback_mats.append(cm)
+                        else:
+                            real_mats.append(cm)
+        finally:
+            to_del = [n for n in merged_nodes if rt.isValidNode(n)]
+            if to_del:
+                try:
+                    rt.delete(to_del)
+                except Exception:
+                    for n in to_del:
+                        try:
+                            if rt.isValidNode(n):
+                                rt.delete(n)
+                        except Exception:
+                            pass
+            try:
+                for i in range(int(rt.LayerManager.count) - 1, -1, -1):
+                    lyr = rt.LayerManager.getLayer(i)
+                    if lyr is None:
+                        continue
+                    lname = str(lyr.name)
+                    if lname not in pre_layers and lname != "0":
+                        try:
+                            rt.LayerManager.deleteLayerByName(lname)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    unique = _dedupe_materials(real_mats)
+    if not unique:
+        unique = _dedupe_materials(fallback_mats)
+    if not unique:
+        unique = _collect_unique_materials_from_mat_lib(rt, max_path)
+    return unique
+
+
+def _assign_materials_to_slots(rt, mats: Sequence[object]) -> List[int]:
+    """Place up to 24 materials into empty/default Material Editor slots and enable viewport display."""
+    assigned_slots: List[int] = []
     try:
-        active_idx = int(getattr(rt, "activeMeditSlot", 1) or 1)
-        chosen_idx = active_idx
         scene_mats = {getattr(n, "material", None) for n in rt.objects}
+        empty_slots: List[int] = []
         for idx in range(1, 25):
             slot_m = rt.meditMaterials[idx]
             slot_name = str(getattr(slot_m, "name", "") or "")
             if slot_m not in scene_mats and (
                 "default" in slot_name.lower() or slot_name.startswith(("01 - ", "02 - ", "03 - ", "Material #"))
             ):
-                chosen_idx = idx
-                break
-        rt.meditMaterials[chosen_idx] = mtl
-        try:
-            rt.activeMeditSlot = chosen_idx
-        except Exception:
-            pass
+                empty_slots.append(idx)
+        for m_i, mtl in enumerate(list(mats)[:24]):
+            try:
+                rt.showTextureMap(mtl, True)
+            except Exception:
+                pass
+            if m_i < len(empty_slots):
+                slot_idx = empty_slots[m_i]
+            else:
+                slot_idx = ((int(getattr(rt, "activeMeditSlot", 1) or 1) - 1 + m_i) % 24) + 1
+            try:
+                rt.meditMaterials[slot_idx] = mtl
+                assigned_slots.append(slot_idx)
+            except Exception:
+                pass
+        if assigned_slots:
+            try:
+                rt.activeMeditSlot = assigned_slots[0]
+            except Exception:
+                pass
     except Exception:
         pass
-    return chosen_idx
+    return assigned_slots
 
 
-def _apply_to_preview_sphere(rt, mtl) -> None:
-    """Reuse or create Atrium_Material_Preview sphere with UVW Map and assign mtl."""
-    sphere = rt.getNodeByName(PREVIEW_SPHERE_NAME)
-    if sphere is None or not rt.isValidNode(sphere):
-        sphere = rt.Sphere(name=PREVIEW_SPHERE_NAME, radius=40.0, segs=48, mapcoords=True)
+def _delete_preview_spheres_rt(rt) -> int:
+    """Delete Atrium_Material_Preview and all Atrium_Material_Preview_* spheres."""
+    to_del = []
+    for obj in rt.objects:
         try:
-            sphere.pos = rt.Point3(0.0, 0.0, 40.0)
+            name = str(getattr(obj, "name", "") or "")
+            if name == PREVIEW_SPHERE_NAME or name.startswith(f"{PREVIEW_SPHERE_NAME}_"):
+                to_del.append(obj)
         except Exception:
             pass
+    if to_del:
         try:
-            uvw = rt.UVWMap(maptype=2)
-            rt.addModifier(sphere, uvw)
+            rt.delete(to_del)
         except Exception:
-            pass
+            for obj in to_del:
+                try:
+                    if rt.isValidNode(obj):
+                        rt.delete(obj)
+                except Exception:
+                    pass
+    return len(to_del)
+
+
+def _create_preview_sphere_node(rt, name: str, x_pos: float, radius: float, mtl: object) -> None:
+    sphere = rt.Sphere(name=name, radius=radius, segs=48, mapcoords=True)
+    try:
+        sphere.pos = rt.Point3(float(x_pos), 0.0, float(radius))
+    except Exception:
+        pass
+    try:
+        uvw = rt.UVWMap(maptype=2)
+        rt.addModifier(sphere, uvw)
+    except Exception:
+        pass
     try:
         sphere.material = mtl
         rt.showTextureMap(mtl, True)
@@ -1166,15 +1342,81 @@ def _apply_to_preview_sphere(rt, mtl) -> None:
         pass
 
 
-def delete_material_preview_sphere() -> bool:
-    """Delete Atrium_Material_Preview sphere from the active 3ds Max scene if present."""
-    rt = _get_rt()
-    sphere = rt.getNodeByName(PREVIEW_SPHERE_NAME)
-    if sphere is not None and rt.isValidNode(sphere):
-        rt.delete(sphere)
+def _apply_materials_preview_and_slots(
+    rt,
+    mats: List[object],
+    mat_name_in_lib: Optional[str] = None,
+    source_label: str = "",
+) -> str:
+    mats = _dedupe_materials(mats)
+    if not mats:
+        raise RuntimeError("No valid materials found to apply.")
+
+    if mat_name_in_lib:
+        filtered = [m for m in mats if str(getattr(m, "name", "")) == mat_name_in_lib]
+        if filtered:
+            mats = filtered
+
+    sel = [
+        o for o in rt.selection
+        if not str(getattr(o, "name", "") or "").startswith(PREVIEW_SPHERE_NAME)
+    ]
+
+    if len(mats) == 1:
+        mtl = mats[0]
+        mname = str(getattr(mtl, "name", "") or source_label or "Material")
+        _assign_materials_to_slots(rt, [mtl])
+        if sel:
+            for obj in sel:
+                try:
+                    obj.material = mtl
+                except Exception:
+                    pass
+            rt.redrawViews()
+            return f"Assigned '{mname}' to {len(sel)} object(s) & Material Slot."
+
+        # Remove multi-spheres if switching back to single preview sphere
+        for obj in list(rt.objects):
+            try:
+                if str(getattr(obj, "name", "") or "").startswith(f"{PREVIEW_SPHERE_NAME}_"):
+                    rt.delete(obj)
+            except Exception:
+                pass
+        sphere = rt.getNodeByName(PREVIEW_SPHERE_NAME)
+        if sphere is None or not rt.isValidNode(sphere):
+            _create_preview_sphere_node(rt, PREVIEW_SPHERE_NAME, 0.0, 40.0, mtl)
+        else:
+            try:
+                sphere.material = mtl
+                rt.showTextureMap(mtl, True)
+            except Exception:
+                pass
+        _place_in_slate_editor(rt, [mtl])
         rt.redrawViews()
-        return True
-    return False
+        return f"Loaded '{mname}' into Material Slot & Preview Sphere ({PREVIEW_SPHERE_NAME})."
+
+    # Multi-material (2+): delete old preview spheres and lay out a neat row
+    _delete_preview_spheres_rt(rt)
+    spacing = 95.0
+    start_x = -0.5 * (len(mats) - 1) * spacing
+    for idx, mtl in enumerate(mats, start=1):
+        x_pos = start_x + (idx - 1) * spacing
+        _create_preview_sphere_node(rt, f"{PREVIEW_SPHERE_NAME}_{idx}", x_pos, 35.0, mtl)
+
+    _assign_materials_to_slots(rt, mats[:24])
+    _place_in_slate_editor(rt, mats[:24])
+    rt.redrawViews()
+    lbl = f" from '{source_label}'" if source_label else ""
+    return f"Loaded & previewed {len(mats)} materials{lbl} on {PREVIEW_SPHERE_NAME}_1..{len(mats)} (Material Slots & Slate)."
+
+
+def delete_material_preview_sphere() -> int:
+    """Delete all Atrium_Material_Preview* spheres from the active 3ds Max scene."""
+    rt = _get_rt()
+    cnt = _delete_preview_spheres_rt(rt)
+    if cnt > 0:
+        rt.redrawViews()
+    return cnt
 
 
 def apply_material_to_viewport_cursor(
@@ -1182,15 +1424,16 @@ def apply_material_to_viewport_cursor(
     library_root: Path,
     screen_x: int,
     screen_y: int,
+    extracted_cache_root: Optional[Path] = None,
+    custom_extractor: str = "",
 ) -> str:
     """
     Apply material on drop: if a scene object is under/selected in the viewport,
-    assign to it; otherwise assign to Material Slot & Atrium_Material_Preview sphere.
+    assign to it; otherwise assign to Material Slot & Atrium_Material_Preview sphere(s).
     """
     rt = _get_rt()
     picked = None
     try:
-        # Attempt viewport hit-test via MaxScript mapScreenToView ray
         ms_cmd = (
             "try ("
             "local r = mapScreenToView mouse.pos 0;"
@@ -1209,4 +1452,9 @@ def apply_material_to_viewport_cursor(
             rt.select(picked)
         except Exception:
             pass
-    return apply_material_in_max(asset, library_root)
+    return apply_material_in_max(
+        asset,
+        library_root,
+        extracted_cache_root=extracted_cache_root,
+        custom_extractor=custom_extractor,
+    )

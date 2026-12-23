@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -51,6 +52,8 @@ from extractor_merger import (  # noqa: E402
     merge_into_3ds_max,
     replace_selected_in_3ds_max,
     resolve_block_max_candidates,
+    safe_float,
+    safe_int,
 )
 from collections_manager import (  # noqa: E402
     CollectionsManager,
@@ -2592,6 +2595,18 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         self.grid_view.setModel(self.model)
         self.grid_view.setItemDelegate(self.delegate)
         self.grid_view.selectionModel().currentChanged.connect(self._on_selection_changed)
+
+        grid_empty_l = QtWidgets.QVBoxLayout(self.grid_view.viewport())
+        grid_empty_l.setContentsMargins(24, 24, 24, 24)
+        self.empty_grid_lbl = QtWidgets.QLabel("")
+        self.empty_grid_lbl.setAlignment(AlignmentFlag.AlignCenter)
+        self.empty_grid_lbl.setWordWrap(True)
+        self.empty_grid_lbl.setStyleSheet(
+            f"color: {PALETTE['text_secondary']}; background: transparent; font-size: 13px; padding: 16px;"
+        )
+        self.empty_grid_lbl.setVisible(False)
+        grid_empty_l.addWidget(self.empty_grid_lbl)
+
         self.splitter.addWidget(self.grid_view)
 
         # Right Collapsible Studio Inspector Panel (Scrollable Body + Pinned Primary CTA)
@@ -2970,13 +2985,48 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
     def _delete_preview_sphere_clicked(self) -> None:
         try:
             removed = delete_material_preview_sphere()
-            self.status_lbl.setText(
-                "Deleted Atrium_Material_Preview sphere from scene."
-                if removed
-                else "No Atrium_Material_Preview sphere found in scene."
-            )
+            if removed:
+                self.status_lbl.setText(f"Deleted {removed} Atrium_Material_Preview sphere(s) from scene.")
+            else:
+                self.status_lbl.setText("No Atrium_Material_Preview sphere found in scene.")
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QMessageBox.warning(self, "Delete Preview Sphere", str(exc))
+
+    def _record_recent_usage(self, item: Optional[dict]) -> None:
+        if not item:
+            return
+        try:
+            self.collections_mgr.record_recent_item(item, max_items=30)
+            cat_list = getattr(self, "cat_list", None)
+            if cat_list is not None:
+                rec_count = self._count_recent_matches()
+                for row in range(cat_list.count()):
+                    it = cat_list.item(row)
+                    if it is not None and it.data(ItemDataRole.UserRole) == "__RECENT__":
+                        it.setText(f"Recent  ({rec_count})")
+                        break
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+
+    def _count_recent_matches(self) -> int:
+        if self.browse_mode == "blocks":
+            pool = self._all_recent_pool()
+        else:
+            pool = [a for a in self.all_assets if a.get("asset_type") == self.browse_mode]
+        return sum(1 for it in pool if self.collections_mgr.match_recent_rank(it) is not None)
+
+    def _all_recent_pool(self) -> List[dict]:
+        seen_ids: Set[str] = set()
+        pool: List[dict] = []
+        for it in self.all_blocks + self.all_assets:
+            uid = str(it.get("id") or it.get("cloud_id") or "")
+            if uid and uid in seen_ids:
+                continue
+            if uid:
+                seen_ids.add(uid)
+            pool.append(it)
+        return pool
 
     def _refresh_renderer_badge(self) -> None:
         ren = detect_active_renderer()
@@ -3037,7 +3087,14 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         try:
             self._refresh_renderer_badge()
             if atype == "material":
-                msg = apply_material_to_viewport_cursor(blk, lib_root, screen_x, screen_y)
+                msg = apply_material_to_viewport_cursor(
+                    blk,
+                    lib_root,
+                    screen_x,
+                    screen_y,
+                    extracted_cache_root=self.get_extracted_cache_root(),
+                    custom_extractor=self.settings.get("extractor_path", ""),
+                )
             elif atype == "hdri":
                 msg = apply_hdri_in_max(
                     blk,
@@ -3047,9 +3104,10 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 )
             else:
                 return
-            self.collections_mgr.record_recent(blk.get("id", ""))
+            self._record_recent_usage(blk)
             self.status_lbl.setText(f"Dropped: {msg}")
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             self.status_lbl.setText(f"Drop apply error: {exc}")
 
     def _on_thumb_size_changed(self, val: int) -> None:
@@ -3476,7 +3534,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                     local_entry_copy["source"] = "local"
                     local_entry_copy["downloaded_local"] = True
                     dl_cid = str(
-                        (self._tg_active_task or {}).get("target_id")
+                        (self._tg_active_task or {}).get("cloud_id")
+                        or (self._tg_active_task or {}).get("target_id")
                         or local_entry_copy.get("cloud_id")
                         or local_entry_copy.get("id")
                         or ""
@@ -4157,8 +4216,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             all_item = QtWidgets.QListWidgetItem(f"All Materials  ({len(scoped)})")
             all_item.setData(ItemDataRole.UserRole, "ALL")
             self.cat_list.addItem(all_item)
-            recent_set = set(self.collections_mgr.get_recent())
-            rec_count = sum(1 for a in scoped if a.get("id", "") in recent_set)
+            rec_count = self._count_recent_matches()
             rec_item = QtWidgets.QListWidgetItem(f"Recent  ({rec_count})")
             rec_item.setData(ItemDataRole.UserRole, "__RECENT__")
             self.cat_list.addItem(rec_item)
@@ -4182,8 +4240,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             all_item = QtWidgets.QListWidgetItem(f"All  ({len(scoped)})")
             all_item.setData(ItemDataRole.UserRole, "ALL")
             self.cat_list.addItem(all_item)
-            recent_set = set(self.collections_mgr.get_recent())
-            rec_count = sum(1 for a in scoped if a.get("id", "") in recent_set)
+            rec_count = self._count_recent_matches()
             rec_item = QtWidgets.QListWidgetItem(f"Recent  ({rec_count})")
             rec_item.setData(ItemDataRole.UserRole, "__RECENT__")
             self.cat_list.addItem(rec_item)
@@ -4202,8 +4259,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
         scoped = self._source_filtered_blocks()
         counts = Counter(b.get("category", "_99_Needs_Visual_Check") for b in scoped)
         fav_count = sum(1 for b in scoped if self.collections_mgr.is_favorite(b.get("id", "")))
-        recent_set = set(self.collections_mgr.get_recent())
-        rec_count = sum(1 for b in scoped if b.get("id", "") in recent_set)
+        rec_count = self._count_recent_matches()
 
         self.cat_list.blockSignals(True)
         self.cat_list.clear()
@@ -4481,16 +4537,36 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
     def _apply_filters(self) -> None:
         cat = self._selected_category()
         if self.browse_mode != "blocks":
+            if cat == "__RECENT__":
+                full_assets = [a for a in self.all_assets if a.get("asset_type") == self.browse_mode]
+                ranked: List[Tuple[int, dict]] = []
+                for item in full_assets:
+                    r = self.collections_mgr.match_recent_rank(item)
+                    if r is not None:
+                        ranked.append((r, item))
+                ranked.sort(key=lambda pair: pair[0])
+                matched = [pair[1] for pair in ranked[:30]]
+                self.filtered_blocks = matched
+                self.model.set_items(matched)
+                self.grid_view.setGridSize(QtCore.QSize(self.size_slider.value() + 18, self.size_slider.value() + 46))
+                if not matched:
+                    self.empty_grid_lbl.setText(
+                        f"No recent {self.browse_mode.upper()} items yet.\n"
+                        "Apply or drag-and-drop an item into 3ds Max to see your last 30 used items here."
+                    )
+                    self.empty_grid_lbl.setVisible(True)
+                    self.status_lbl.setText(f"[{self.browse_mode.upper()}] Recent: No recently used items yet.")
+                else:
+                    self.empty_grid_lbl.setVisible(False)
+                    self.status_lbl.setText(f"[{self.browse_mode.upper()}] Recent: Showing {len(matched)} most recently used item(s)")
+                return
+
+            self.empty_grid_lbl.setVisible(False)
             query_words = [w.strip().lower() for w in self.search_edit.text().split() if w.strip()]
             scoped = self._source_filtered_assets(self.browse_mode)
-            recent_ids = self.collections_mgr.get_recent()
-            recent_rank = {rid: idx for idx, rid in enumerate(recent_ids)}
-            matched: List[dict] = []
+            matched = []
             for item in scoped:
-                if cat == "__RECENT__":
-                    if item.get("id", "") not in recent_rank:
-                        continue
-                elif cat != "ALL":
+                if cat != "ALL":
                     if self.browse_mode == "material":
                         if self._resolve_material_category(item) != cat:
                             continue
@@ -4516,9 +4592,9 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
 
             sort_idx = self.sort_combo.currentIndex()
             if sort_idx == 1:
-                matched.sort(key=lambda b: float(b.get("file_size_mb", 0)), reverse=True)
+                matched.sort(key=lambda b: safe_float(b.get("file_size_mb"), 0.0) or 0.0, reverse=True)
             elif sort_idx == 2:
-                matched.sort(key=lambda b: float(b.get("file_size_mb", 0)))
+                matched.sort(key=lambda b: safe_float(b.get("file_size_mb"), 0.0) or 0.0)
             else:
                 matched.sort(key=lambda b: b.get("name", "").lower())
 
@@ -4527,6 +4603,31 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             self.grid_view.setGridSize(QtCore.QSize(self.size_slider.value() + 18, self.size_slider.value() + 46))
             self.status_lbl.setText(f"[{self.browse_mode.upper()}] Showing {len(matched)} of {len(scoped)} asset(s)")
             return
+
+        if cat == "__RECENT__" and self.active_collection is None:
+            ranked_blks: List[Tuple[int, dict]] = []
+            for it in self._all_recent_pool():
+                r = self.collections_mgr.match_recent_rank(it)
+                if r is not None:
+                    ranked_blks.append((r, it))
+            ranked_blks.sort(key=lambda pair: pair[0])
+            matched = [pair[1] for pair in ranked_blks[:30]]
+            self.filtered_blocks = matched
+            self.model.set_items(matched)
+            self.grid_view.setGridSize(QtCore.QSize(self.size_slider.value() + 18, self.size_slider.value() + 46))
+            if not matched:
+                self.empty_grid_lbl.setText(
+                    "No recent items yet.\n"
+                    "Merge a block or apply a Material, HDRI, or IES light to see your last 30 used items here."
+                )
+                self.empty_grid_lbl.setVisible(True)
+                self.status_lbl.setText("Recent: No recently used items yet.")
+            else:
+                self.empty_grid_lbl.setVisible(False)
+                self.status_lbl.setText(f"[Recent] Showing {len(matched)} most recently used item(s)")
+            return
+
+        self.empty_grid_lbl.setVisible(False)
 
         ai_ranking_active = self.ai_active_mode in ("text", "image") and bool(self.ai_order)
         query_words = (
@@ -4580,9 +4681,9 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
             if sort_idx == 0:
                 matched.sort(key=lambda b: b.get("name", "").lower())
             elif sort_idx == 1:
-                matched.sort(key=lambda b: float(b.get("file_size_mb", 0)), reverse=True)
+                matched.sort(key=lambda b: safe_float(b.get("file_size_mb"), 0.0) or 0.0, reverse=True)
             elif sort_idx == 2:
-                matched.sort(key=lambda b: float(b.get("file_size_mb", 0)))
+                matched.sort(key=lambda b: safe_float(b.get("file_size_mb"), 0.0) or 0.0)
             elif sort_idx == 3:
                 matched.sort(key=lambda b: (b.get("category", ""), b.get("name", "").lower()))
 
@@ -4828,13 +4929,20 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 chosen_name = self.mat_lib_combo.currentText()
                 if chosen_name.startswith("("):
                     chosen_name = ""
-                msg = apply_material_in_max(blk, lib_root, mat_name_in_lib=chosen_name or None)
+                msg = apply_material_in_max(
+                    blk,
+                    lib_root,
+                    mat_name_in_lib=chosen_name or None,
+                    extracted_cache_root=self.get_extracted_cache_root(),
+                    custom_extractor=self.settings.get("extractor_path", ""),
+                )
             else:
                 self.merge_selected_block()
                 return
-            self.collections_mgr.record_recent(blk.get("id", ""))
+            self._record_recent_usage(blk)
             self.status_lbl.setText(msg)
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QMessageBox.critical(self, "Apply Asset Failed", str(exc))
             self.status_lbl.setText(f"Apply error: {exc}")
 
@@ -5616,6 +5724,7 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                         auto_assign_layer=self.chk_assign_layer.isChecked(),
                         smart_place_after_merge=self.chk_smart_place.isChecked(),
                     )
+                    self._record_recent_usage(blk)
                     self.status_lbl.setText(
                         f"Loaded cached {proxy_kind.upper()} proxy '{proxy_file.name}' as '{result['grouped_name']}'"
                     )
@@ -5652,8 +5761,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 smart_place_after_merge=self.chk_smart_place.isChecked(),
                 auto_check_unit_scale=self.chk_unit_scale.isChecked(),
             )
-            self._persist_block_metrics(blk, result.get("dimensions_cm"), int(result.get("poly_count") or 0))
-            self.collections_mgr.record_recent(blk.get("id", ""))
+            self._persist_block_metrics(blk, result.get("dimensions_cm"), safe_int(result.get("poly_count"), 0))
+            self._record_recent_usage(blk)
 
             msg = f"Merged '{blk.get('name', '')}' ({result['merged_count']} obj"
             if result.get("proxy_used"):
@@ -5680,10 +5789,12 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 QtWidgets.QApplication.restoreOverrideCursor()
                 QtWidgets.QMessageBox.warning(self, "Chaos Vantage / Unit Check", "\n".join(warnings))
         except CorruptArchiveError as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QApplication.restoreOverrideCursor()
             self._show_corrupt_archive_dialog(blk, exc)
             self.status_lbl.setText(f"Corrupt archive: {exc.archive_path.name}")
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.critical(self, "Merge Failed", str(exc))
             self.status_lbl.setText(f"Merge error: {exc}")
@@ -5741,8 +5852,8 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 auto_assign_layer=self.chk_assign_layer.isChecked(),
                 auto_check_unit_scale=self.chk_unit_scale.isChecked(),
             )
-            self._persist_block_metrics(blk, result.get("dimensions_cm"), int(result.get("poly_count") or 0))
-            self.collections_mgr.record_recent(blk.get("id", ""))
+            self._persist_block_metrics(blk, result.get("dimensions_cm"), safe_int(result.get("poly_count"), 0))
+            self._record_recent_usage(blk)
             n_rep = int(result.get("replaced_count") or 1)
             msg = f"Replaced {n_rep} target(s) with '{blk.get('name', '')}'"
             if result.get("layer_name"):
@@ -5756,10 +5867,12 @@ class LibraryBrowserWidget(QtWidgets.QWidget):
                 QtWidgets.QApplication.restoreOverrideCursor()
                 QtWidgets.QMessageBox.warning(self, "Chaos Vantage / Unit Check", "\n".join(warnings))
         except CorruptArchiveError as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QApplication.restoreOverrideCursor()
             self._show_corrupt_archive_dialog(blk, exc)
             self.status_lbl.setText(f"Corrupt archive: {exc.archive_path.name}")
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.warning(self, "Replace Selected", str(exc))
             self.status_lbl.setText(f"Replace error: {exc}")

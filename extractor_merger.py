@@ -32,6 +32,34 @@ TEXTURE_EXTS: Set[str] = {
 EXTRACT_MARKER = ".extract_done"
 
 
+def safe_float(val: object, default: Optional[float] = 0.0) -> Optional[float]:
+    """Safely coerce numbers, numeric strings, or pymxs wrappers to float."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return float(int(val))
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        s = str(val).strip().replace(",", "")
+        if not s:
+            return default
+        return float(s)
+    except (ValueError, TypeError):
+        return default
+
+
+def safe_int(val: object, default: int = 0) -> int:
+    """Safely coerce numbers, numeric strings, or pymxs wrappers to int."""
+    fval = safe_float(val, None)
+    if fval is None:
+        return default
+    try:
+        return int(round(fval))
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
 @dataclass
 class DetectedExtractors:
     seven_zip: Optional[str] = None
@@ -591,7 +619,7 @@ def _get_system_unit_to_cm_factor(rt: object) -> float:
         pass
     try:
         sys_type = str(rt.units.SystemType).lower()
-        sys_scale = float(getattr(rt.units, "SystemScale", 1.0) or 1.0)
+        sys_scale = safe_float(getattr(rt.units, "SystemScale", 1.0), 1.0) or 1.0
         cm_map = {
             "millimeters": 0.1,
             "centimeters": 1.0,
@@ -627,8 +655,14 @@ def _compute_nodes_bbox(rt: object, nodes: Sequence[object]) -> Optional[Tuple[f
         try:
             mn = n.min
             mx = n.max
-            nx0, ny0, nz0 = float(mn.x), float(mn.y), float(mn.z)
-            nx1, ny1, nz1 = float(mx.x), float(mx.y), float(mx.z)
+            nx0 = safe_float(mn.x, None)
+            ny0 = safe_float(mn.y, None)
+            nz0 = safe_float(mn.z, None)
+            nx1 = safe_float(mx.x, None)
+            ny1 = safe_float(mx.y, None)
+            nz1 = safe_float(mx.z, None)
+            if None in (nx0, ny0, nz0, nx1, ny1, nz1):
+                continue
             if nx0 < min_x:
                 min_x = nx0
             if ny0 < min_y:
@@ -1150,7 +1184,10 @@ def _check_and_fix_unit_scale(rt, nodes: List[object], block_category: str = "")
     dims_cm = _compute_dimensions_cm(rt, nodes)
     if not dims_cm:
         return ""
-    max_cm = max(dims_cm)
+    dim_vals = [safe_float(dims_cm.get(k), 0.0) or 0.0 for k in ("w", "d", "h")]
+    max_cm = max(dim_vals) if dim_vals else 0.0
+    if max_cm <= 0.0:
+        return ""
     scale_factor = 1.0
     note = ""
     if max_cm > 2500.0:
@@ -1262,7 +1299,7 @@ def _merge_and_prepare_temp(
     if vantage_ready_check and temp_nodes:
         warnings.extend(check_vantage_compatibility(rt, temp_nodes))
 
-    total_faces = _count_nodes_faces(rt, temp_nodes) if temp_nodes else 0
+    total_faces = safe_int(_count_nodes_faces(rt, temp_nodes) if temp_nodes else 0, 0)
     dimensions_cm = _compute_dimensions_cm(rt, temp_nodes) if temp_nodes else None
 
     proxy_used = ""
@@ -1271,7 +1308,7 @@ def _merge_and_prepare_temp(
         and proxy_cache_root is not None
         and block_id
         and temp_nodes
-        and total_faces > max(1000, int(proxy_face_threshold))
+        and total_faces > max(1000, safe_int(proxy_face_threshold, 150000))
     ):
         exported_proxy = _export_nodes_to_proxy(
             rt=rt,

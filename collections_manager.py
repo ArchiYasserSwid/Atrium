@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -39,6 +40,7 @@ class CollectionsManager:
         self.can_edit_shared = bool(can_edit_shared)
         self.favorites: List[str] = []
         self.recent: List[str] = []
+        self.recent_entries: List[dict] = []
         self.collections: Dict[str, List[str]] = {}
         self._shared_collections: Dict[str, List[str]] = {}
         self.load()
@@ -49,6 +51,14 @@ class CollectionsManager:
                 data = json.loads(self.json_path.read_text(encoding="utf-8"))
                 self.favorites = list(dict.fromkeys(str(x) for x in data.get("favorites", []) if x))
                 self.recent = list(dict.fromkeys(str(x) for x in data.get("recent", []) if x))[:30]
+                raw_entries = data.get("recent_entries") or []
+                self.recent_entries = []
+                for ent in raw_entries:
+                    if isinstance(ent, dict) and (ent.get("id") or ent.get("cloud_id") or ent.get("path")):
+                        self.recent_entries.append(dict(ent))
+                if not self.recent_entries and self.recent:
+                    self.recent_entries = [{"id": rid, "timestamp": 0.0} for rid in self.recent]
+                self.recent_entries = self.recent_entries[:30]
                 raw_cols = data.get("collections", {}) or {}
                 self.collections = {
                     str(k): list(dict.fromkeys(str(x) for x in v if x))
@@ -58,10 +68,12 @@ class CollectionsManager:
             except Exception:
                 self.favorites = []
                 self.recent = []
+                self.recent_entries = []
                 self.collections = {}
         else:
             self.favorites = []
             self.recent = []
+            self.recent_entries = []
             self.collections = {}
 
         if self.shared_json_path and self.shared_json_path.is_file():
@@ -83,6 +95,7 @@ class CollectionsManager:
             "schema_version": 1,
             "favorites": self.favorites,
             "recent": self.recent[:30],
+            "recent_entries": self.recent_entries[:30],
             "collections": self.collections,
         }
         self.json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,13 +103,80 @@ class CollectionsManager:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp), str(self.json_path))
 
+    @staticmethod
+    def _norm_path_key(raw: object) -> str:
+        return str(raw or "").replace("\\", "/").strip().lstrip("/").lower()
+
+    @classmethod
+    def _item_keys(cls, item: dict) -> tuple[set[str], set[str]]:
+        ids: set[str] = set()
+        paths: set[str] = set()
+        for k in ("id", "cloud_id", "downloaded_local_id"):
+            v = str(item.get(k) or "").strip()
+            if v:
+                ids.add(v)
+        for pk in ("archive_path", "file_path", "folder_path", "path"):
+            p = cls._norm_path_key(item.get(pk))
+            if p:
+                paths.add(p)
+        return ids, paths
+
     def record_recent(self, item_id: str, max_items: int = 30) -> None:
         sid = str(item_id or "").strip()
         if not sid:
             return
-        self.recent = [sid] + [x for x in self.recent if x != sid]
-        self.recent = self.recent[:max_items]
+        self.record_recent_item({"id": sid}, max_items=max_items)
+
+    def record_recent_item(self, item: dict, max_items: int = 30) -> None:
+        if not isinstance(item, dict):
+            return
+        ids, paths = self._item_keys(item)
+        if not ids and not paths:
+            return
+        primary_id = str(item.get("id") or item.get("cloud_id") or "").strip()
+        primary_path = (
+            self._norm_path_key(item.get("archive_path"))
+            or self._norm_path_key(item.get("file_path"))
+            or self._norm_path_key(item.get("folder_path"))
+            or self._norm_path_key(item.get("path"))
+        )
+        new_entry = {
+            "id": primary_id,
+            "cloud_id": str(item.get("cloud_id") or "").strip(),
+            "downloaded_local_id": str(item.get("downloaded_local_id") or "").strip(),
+            "path": primary_path,
+            "asset_type": str(item.get("asset_type") or "block"),
+            "name": str(item.get("name") or ""),
+            "timestamp": time.time(),
+        }
+
+        filtered: List[dict] = []
+        for ent in self.recent_entries:
+            e_ids, e_paths = self._item_keys(ent)
+            if (ids & e_ids) or (paths & e_paths):
+                continue
+            filtered.append(ent)
+
+        self.recent_entries = [new_entry] + filtered
+        self.recent_entries = self.recent_entries[:max_items]
+        self.recent = [
+            str(e.get("id") or e.get("cloud_id") or e.get("path"))
+            for e in self.recent_entries
+            if (e.get("id") or e.get("cloud_id") or e.get("path"))
+        ][:max_items]
         self.save()
+
+    def match_recent_rank(self, item: dict) -> Optional[int]:
+        if not self.recent_entries:
+            return None
+        ids, paths = self._item_keys(item)
+        if not ids and not paths:
+            return None
+        for idx, ent in enumerate(self.recent_entries):
+            e_ids, e_paths = self._item_keys(ent)
+            if (ids & e_ids) or (paths & e_paths):
+                return idx
+        return None
 
     def get_recent(self) -> List[str]:
         return list(self.recent)
